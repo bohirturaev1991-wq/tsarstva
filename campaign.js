@@ -1,7 +1,7 @@
 // «Царства древности» — кампания на карте мира
 import * as d3 from "d3";
 import * as topojson from "topojson";
-import { CLASSES, CULTURES, FACTIONS, PROVS, FILLERS, REGIONS, SHIPS, NAVIES, SEAS, SEA_LINKS, STRAITS, FLEET_START, WALLS, TRAITS, GEN_NAMES, GEN_NAME_OVERRIDE, HIST_GENERALS, HIST_REL, HIST_ALLIANCES } from "./data.js";
+import { CLASSES, CULTURES, FACTIONS, PROVS, FILLERS, REGIONS, SHIPS, NAVIES, SEAS, SEA_LINKS, STRAITS, FLEET_START, WALLS, TRAITS, GEN_NAMES, GEN_NAME_OVERRIDE, HIST_GENERALS, HIST_REL, HIST_ALLIANCES, GOODS, PROV_GOODS, HIST_TRADE, MARKETS } from "./data.js";
 import { runBattle } from "./battle.js";
 import { runNaval } from "./naval.js";
 
@@ -11,13 +11,13 @@ const SAVE = "tsarstva-save-v3";
 const MAX_UNITS = 20, MAX_SHIPS = 14, FLEET_MP = 3;
 const W = 4200;
 let H = 2000;
-let landPath, cells = [], P = [], NB = [], PS = [], PORT = [], SEA = [], seaCells = [], seaDel, EDGES = [], hitCtx, fillPattern;
+let landPath, cells = [], P = [], NB = [], PS = [], PORT = [], ADJ = [], SEA = [], seaCells = [], seaDel, EDGES = [], hitCtx, fillPattern;
 let S = null;
 let view = { x: 0, y: 0, k: 0.5 };
 let sel = { prov: -1, army: null, fleet: null, sea: -1 };
 let tg = { prov: new Map(), sea: new Map() }; // цели хода: индекс → действие
 let hover = { prov: -1, sea: -1 };
-let busy = false, aiRunning = false;
+let busy = false, aiRunning = false, showPaths = false;
 
 const rnd = (a, b) => a + Math.random() * (b - a);
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
@@ -102,6 +102,16 @@ async function initGeo() {
     }
     for (const z of PS[p.i]) SEA[z].coast.push(p.i);
   }
+
+  // граф торговых путей: провинции, затем моря; перевозка по морю в 2,5 раза дешевле
+  ADJ = [...P, ...SEA].map(() => []);
+  const road = (u, v, km) => { ADJ[u].push([v, km]); ADJ[v].push([u, km]); };
+  const seaLL = SEAS.map((s) => ({ lat: s[1], lon: s[2] }));
+  for (const p of P) {
+    for (const j of NB[p.i]) if (j > p.i) road(p.i, j, haversine(p, P[j]));
+    for (const z of PS[p.i]) road(p.i, P.length + z, 60 + haversine(p, seaLL[z]) * 0.4);
+  }
+  for (const [a, b] of SEA_LINKS) road(P.length + a, P.length + b, haversine(seaLL[a], seaLL[b]) * 0.4);
 
   const pc = document.createElement("canvas"); pc.width = pc.height = 12;
   const g = pc.getContext("2d");
@@ -266,11 +276,6 @@ function upkeep(f) {
   for (const x of fleetsOf(f)) for (const s of x.ships) up += shipCost(f, s.r) * 0.08;
   return up;
 }
-function income(f) {
-  let inc = 0;
-  for (const i of provsOf(f)) inc += 40 + P[i].w * 90 + S.prov[i].lvl * 60 + (PS[i].length ? 30 : 0);
-  return Math.round(inc + tradeIncome(f) - upkeep(f));
-}
 function neighborFactions(f) {
   const set = new Set();
   for (const i of provsOf(f)) {
@@ -294,7 +299,6 @@ const alliesOf = (f) => partners(S.ally, f);
 const tradersOf = (f) => partners(S.trade, f);
 function relName(v) { return v <= -50 ? "враждебные" : v <= -15 ? "холодные" : v < 15 ? "ровные" : v < 50 ? "добрые" : "дружественные"; }
 function relColor(v) { return v <= -50 ? "#ff7b6b" : v <= -15 ? "#f0b070" : v < 15 ? "#ddd" : v < 50 ? "#b5e08a" : "#7be07b"; }
-const tradeIncome = (f) => tradersOf(f).filter(alive).reduce((t, g) => t + 30 + Math.min(60, provsOf(g).length * 4), 0);
 const involves = (...fs) => fs.includes(S.player);
 const relevant = (...fs) => involves(...fs) || fs.some((f) => atWar(S.player, f) || allied(S.player, f) || neighborFactions(S.player).includes(f));
 function makeAlliance(a, b) {
@@ -347,6 +351,8 @@ function initDiplomacy() {
   S.rel = {}; S.ally = {}; S.trade = {}; S.dipT = {};
   for (const [a, b, v] of HIST_REL) if (FK[a] && FK[b]) S.rel[warKey(a, b)] = v;
   for (const [a, b] of HIST_ALLIANCES) if (FK[a] && FK[b]) { S.ally[warKey(a, b)] = S.year; S.trade[warKey(a, b)] = S.year; }
+  for (const [a, b] of HIST_TRADE) if (FK[a] && FK[b] && !atWar(a, b)) { S.trade[warKey(a, b)] = S.year; S.rel[warKey(a, b)] = Math.max(15, rel(a, b)); }
+  for (const p of P) if (MARKETS.includes(p.name)) S.prov[p.i].mkt = 1;
 }
 // раз в год: отношения меняются от событий
 function driftRelations() {
@@ -375,9 +381,16 @@ async function aiDiplomacy(f) {
     const g = cands.find((g) => (rel(f, g) >= 25 && warsOf(f).some((e) => atWar(g, e))) || rel(f, g) >= 55);
     if (g) makeAlliance(f, g);
   }
-  if (Math.random() < 0.05) {
-    const g = neighborFactions(f).find((g) => g !== me && !atWar(f, g) && !trading(f, g) && rel(f, g) >= 10);
-    if (g) { S.trade[warKey(f, g)] = S.year; addRel(f, g, 5); }
+  if (Math.random() < 0.15 && tradersOf(f).length < tradeCap(f)) {
+    const pool = neighborFactions(f), far = FACTIONS.map((x) => x.key);
+    for (let k = 0; k < 8; k++) pool.push(pick(far));
+    const cands = [...new Set(pool)].filter((g) => g !== f && g !== me && alive(g) && !atWar(f, g) && !trading(f, g) && rel(f, g) >= -10 && tradersOf(g).length < tradeCap(g));
+    const best = cands.map((g) => [g, deal(f, g)]).filter(([, d]) => d.path).sort((x, y) => y[1].inc - x[1].inc)[0];
+    if (best) signTrade(f, best[0]);
+  }
+  if (S.gold[f] > 1100 && tradersOf(f).length >= tradeCap(f) && tradeCap(f) < 6 && Math.random() < 0.2) {
+    const i = provsOf(f).filter((i) => !S.prov[i].mkt).sort((x, y) => P[y].w - P[x].w)[0];
+    if (i !== undefined) { S.gold[f] -= marketCost; S.prov[i].mkt = 1; }
   }
   if (!alive(me) || f === me) return;
   const r = rel(f, me);
@@ -397,9 +410,11 @@ async function aiDiplomacy(f) {
     return;
   }
   // торговля с игроком
-  if (!trading(f, me) && r >= 20 && neighborFactions(me).includes(f) && Math.random() < 0.04) {
-    const ok = await modal(`<h2>📜 Торговый договор</h2><p>Держава <b>${esc(FK[f].name)}</b> предлагает торговый договор: обе стороны получают доход каждый год.</p>`, [{ t: "Отказать", v: false }, { t: "Подписать", v: true, cls: "primary" }]);
-    if (ok) { S.trade[warKey(f, me)] = S.year; addRel(f, me, 5); log(`Торговый договор с державой ${FK[f].name}`, "good"); } else addRel(f, me, -3);
+  if (!trading(f, me) && r >= -10 && tradersOf(f).length < tradeCap(f) && tradersOf(me).length < tradeCap(me) && Math.random() < (r >= 20 || neighborFactions(me).includes(f) ? 0.05 : 0.01)) {
+    const d = deal(me, f);
+    if (!d.path || d.inc < 35) return;
+    const ok = await modal(`<h2>📜 Торговый договор</h2><p>Держава <b>${esc(FK[f].name)}</b> предлагает торговый договор.</p><p>Вы продаёте: ${gList(d.give)}<br>Вы получаете: ${gList(d.get)}<br>Доход: <b>+${d.inc} 💰</b> в год</p><p class=muted>Путь: ${esc(routeText(d.path))}. Занято договоров: ${tradersOf(me).length} из ${tradeCap(me)}.</p>`, [{ t: "Отказать", v: false }, { t: "Подписать", v: true, cls: "primary" }]);
+    if (ok) signTrade(f, me); else addRel(f, me, -3);
   }
 }
 
@@ -434,6 +449,130 @@ function newGame(player) {
 }
 function save() { try { localStorage.setItem(SAVE, JSON.stringify(S)); } catch {} }
 function load() { try { return JSON.parse(localStorage.getItem(SAVE)); } catch { return null; } }
+
+// ---------------- товары и торговые пути ----------------
+const TRADE_MAX = 3600, TOP_GOODS = 4; // предельная «длина» пути; сколько главных товаров идёт по договору
+const marketCost = 500;
+const goodsAt = (pi) => PROV_GOODS[P[pi].name] || [];
+const gIcon = (g) => GOODS[g][1], gName = (g) => GOODS[g][0];
+const gList = (gs) => gs.map((g) => `<span title="${esc(gName(g))} — ${esc(GOODS[g][4])}">${gIcon(g)} ${esc(gName(g))}</span>`).join(", ") || "—";
+let TC = null; // посчитанная торговля; пересчитывается, когда меняется карта, войны, договоры или флоты в море
+function tradeSig() {
+  return S.year + "/" + S.prov.map((p) => p.o + (p.siege ? "!" : "")).join() + "/" + Object.keys(S.wars).join() + "/" + Object.keys(S.trade).join() + "/" + S.fleets.filter((x) => x.s >= 0).map((x) => x.f + x.s + ":" + x.ships.length).join();
+}
+function ownGoods(f) {
+  const m = new Map();
+  for (const i of provsOf(f)) if (!S.prov[i].siege) for (const g of goodsAt(i)) m.set(g, (m.get(g) || 0) + 1);
+  return m;
+}
+// Можно ли торговому флоту пройти море: враг блокирует, если его корабли сильнее наших
+function seaBlocked(z, a, b) {
+  let foe = 0, own = 0;
+  for (const x of S.fleets) {
+    if (x.s !== z || !x.ships.length) continue;
+    if (atWar(x.f, a) || atWar(x.f, b)) foe += shipsPower(x.f, x.ships);
+    else if (x.f === a || x.f === b) own += shipsPower(x.f, x.ships);
+  }
+  return foe > own;
+}
+// Кратчайший путь между столицами: по своим землям и по морю дешевле, через земли врагов хода нет
+function tradeRoute(a, b) {
+  const from = provsOf(a)[0], to = provsOf(b)[0], n = P.length;
+  if (from === undefined || to === undefined || S.prov[from].siege || S.prov[to].siege) return null;
+  const dist = new Array(ADJ.length).fill(Infinity), prev = new Array(ADJ.length).fill(-1), done = new Array(ADJ.length).fill(false);
+  const ok = (v) => {
+    if (v >= n) return !seaBlocked(v - n, a, b);
+    if (S.prov[v].siege) return false;
+    const o = S.prov[v].o;
+    return o === a || o === b || (!atWar(o, a) && !atWar(o, b));
+  };
+  const home = (v) => v >= n || S.prov[v].o === a || S.prov[v].o === b;
+  dist[from] = 0;
+  for (;;) {
+    let u = -1;
+    for (let i = 0; i < dist.length; i++) if (!done[i] && dist[i] < Infinity && (u < 0 || dist[i] < dist[u])) u = i;
+    if (u < 0 || dist[u] > TRADE_MAX) return null;
+    if (u === to) break;
+    done[u] = true;
+    for (const [v, km] of ADJ[u]) {
+      if (done[v]) continue;
+      const d = dist[u] + km * (u < n && v < n && home(u) && home(v) ? 0.4 : 1);
+      if (d < dist[v] && ok(v)) { dist[v] = d; prev[v] = u; }
+    }
+  }
+  const path = [];
+  for (let v = to; v >= 0; v = prev[v]) path.unshift(v);
+  return path;
+}
+// Выгода договора: продаём то, чего нет у партнёра, и перепродаём привезённое у себя
+const marketSize = (f) => Math.min(1.3, 0.45 + provsOf(f).length * 0.08);
+function dealOf(a, b, own) {
+  const A = own(a), B = own(b);
+  const top = (X, Y) => [...X.keys()].filter((g) => !Y.has(g)).sort((x, y) => GOODS[y][2] - GOODS[x][2]);
+  const ab = top(A, B), ba = top(B, A);
+  const sum = (l) => l.slice(0, TOP_GOODS).reduce((t, g) => t + GOODS[g][2], 0);
+  return { a, b, ab, ba, va: Math.round(15 + sum(ab) * 0.6 * marketSize(b) + sum(ba) * 0.15), vb: Math.round(15 + sum(ba) * 0.6 * marketSize(a) + sum(ab) * 0.15) };
+}
+function trade() {
+  if (TC && aiRunning && TC.s === S) return TC; // во время ходов ИИ хватает картины на начало года
+  const sig = tradeSig();
+  if (TC && TC.s === S && TC.sig === sig) return TC;
+  const ownC = {}, own = (f) => (ownC[f] ||= ownGoods(f));
+  TC = { s: S, sig, own, routes: {}, imp: {}, inc: {}, toll: {}, prev: {} };
+  for (const k of Object.keys(S.trade)) {
+    const [a, b] = k.split("|");
+    if (!alive(a) || !alive(b)) continue;
+    const d = dealOf(a, b, own);
+    d.path = tradeRoute(a, b);
+    TC.routes[k] = d;
+    if (!d.path) continue;
+    TC.inc[a] = (TC.inc[a] || 0) + d.va; TC.inc[b] = (TC.inc[b] || 0) + d.vb;
+    for (const [to, from, list] of [[b, a, d.ab], [a, b, d.ba]]) { const m = (TC.imp[to] ||= new Map()); for (const g of list) if (!m.has(g)) m.set(g, from); }
+    // пошлины тем, через чьи земли идёт караван
+    for (const o of new Set(d.path.filter((v) => v < P.length).map((v) => S.prov[v].o))) if (o !== a && o !== b) TC.toll[o] = (TC.toll[o] || 0) + Math.max(4, Math.round((d.va + d.vb) * 0.06));
+  }
+  return TC;
+}
+// Выгода возможного договора f с g: { give, get, inc, path }
+function deal(f, g) {
+  const t = trade(), k = warKey(f, g);
+  let d = t.routes[k] || t.prev[k];
+  if (!d) { const [a, b] = k.split("|"); d = t.prev[k] = dealOf(a, b, t.own); d.path = tradeRoute(a, b); }
+  return d.a === f ? { give: d.ab, get: d.ba, inc: d.va, path: d.path } : { give: d.ba, get: d.ab, inc: d.vb, path: d.path && d.path.slice().reverse() };
+}
+const hasGood = (f, g) => { const t = trade(); return t.own(f).has(g) || !!(t.imp[f] && t.imp[f].has(g)); };
+const luxCount = (f) => Object.keys(GOODS).filter((g) => GOODS[g][3] === "l" && hasGood(f, g)).length;
+const luxBonus = (f) => Math.min(0.15, luxCount(f) * 0.015);
+const marketsOf = (f) => provsOf(f).filter((i) => S.prov[i].mkt).length;
+const tradeCap = (f) => 2 + marketsOf(f);
+function routeText(path) {
+  if (!path) return "путь перерезан войной или слишком далёк";
+  const mid = path.slice(1, -1), step = Math.max(1, Math.ceil(mid.length / 4));
+  const names = mid.filter((_, i) => i % step === 0).map((v) => (v < P.length ? P[v].name : "🌊 " + SEA[v - P.length].name));
+  return [P[path[0]].name, ...names, P[path[path.length - 1]].name].join(" → ");
+}
+function signTrade(a, b) { S.trade[warKey(a, b)] = S.year; addRel(a, b, 5); if (involves(a, b)) log(`Торговый договор с державой ${FK[a === S.player ? b : a].name}`, "good"); }
+// Цены с учётом товаров
+function priceOf(f, ri) {
+  const c = rosterOf(f)[ri][1], kind = CLASSES[c].kind;
+  let m = 1;
+  if (kind === "inf" && hasGood(f, "iron")) m -= 0.1;
+  if ((c === "heavy" || c === "spear" || c === "pike") && hasGood(f, "bronze")) m -= 0.1;
+  if (kind === "cav" && hasGood(f, "horses")) m -= 0.15;
+  if (kind === "ele" && hasGood(f, "eleph")) m -= 0.25;
+  return Math.round((costOf(f, ri) * m) / 5) * 5;
+}
+const shipPrice = (f, ri) => Math.round((shipCost(f, ri) * (hasGood(f, "timber") ? 0.85 : 1)) / 5) * 5;
+const wallPrice = (f, st) => Math.round((350 * (st.walls + 1) * (hasGood(f, "timber") ? 0.85 : 1)) / 5) * 5;
+const devPrice = (f, st) => Math.round((400 * (st.lvl + 1) * (hasGood(f, "stone") ? 0.85 : 1)) / 5) * 5;
+const provIncome = (i) => 40 + P[i].w * 90 + S.prov[i].lvl * 60 + (PS[i].length ? 30 : 0) + (S.prov[i].mkt ? 25 : 0);
+const mineIncome = (i) => (goodsAt(i).includes("silver") && !S.prov[i].siege ? 50 : 0);
+function budget(f) {
+  const t = trade(), my = provsOf(f);
+  const tax = my.reduce((s, i) => s + provIncome(i), 0);
+  return { tax, lux: Math.round(tax * luxBonus(f)), mines: my.reduce((s, i) => s + mineIncome(i), 0), trade: t.inc[f] || 0, toll: t.toll[f] || 0, up: Math.round(upkeep(f) * (hasGood(f, "salt") ? 0.95 : 1)) };
+}
+function income(f) { const b = budget(f); return b.tax + b.lux + b.mines + b.trade + b.toll - b.up; }
 
 // ---------------- стены и осады ----------------
 const WALL_NAMES = ["нет", "частокол", "каменные стены", "мощные укрепления"];
@@ -658,10 +797,39 @@ function draw() {
       ctx.fillStyle = "#2b1d10"; ctx.fillText(p.name, p.x, p.y + r + 2 / k);
     }
   }
-  // флоты и армии
   ctx.textBaseline = "middle";
+  if (showPaths) drawTrade();
+  // флоты и армии
   for (const fl of S.fleets) drawFleet(fl);
   for (const a of S.armies) if (a.p >= 0) drawArmy(a);
+}
+// Товары у городов и торговые пути
+function drawTrade() {
+  const k = view.k, t = trade();
+  const node = (v) => (v < P.length ? P[v] : SEA[v - P.length]);
+  const routes = Object.entries(t.routes).filter(([, d]) => d.path).sort(([a], [b]) => a.split("|").includes(S.player) - b.split("|").includes(S.player));
+  ctx.lineJoin = "round"; ctx.lineCap = "round";
+  for (const [key, d] of routes) {
+    const mine = key.split("|").includes(S.player), pts = d.path.map(node);
+    const path = new Path2D(); path.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length - 1; i++) path.quadraticCurveTo(pts[i].x, pts[i].y, (pts[i].x + pts[i + 1].x) / 2, (pts[i].y + pts[i + 1].y) / 2);
+    path.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+    ctx.lineWidth = (mine ? 6 : 3) / k; ctx.strokeStyle = mine ? "rgba(60,35,10,0.75)" : "rgba(255,250,230,0.5)"; ctx.stroke(path);
+    ctx.setLineDash([9 / k, 6 / k]); ctx.lineWidth = (mine ? 3 : 1.4) / k; ctx.strokeStyle = mine ? "#ffd75e" : "rgba(110,60,20,0.8)"; ctx.stroke(path); ctx.setLineDash([]);
+  }
+  if (k < 0.35) return;
+  for (const p of P) {
+    const gs = goodsAt(p.i);
+    if (!gs.length || (k < 0.7 && p.w < 2 && S.prov[p.i].o !== S.player)) continue;
+    ctx.save(); ctx.translate(p.x, p.y); ctx.scale(1 / k, 1 / k);
+    const w = gs.length * 17 + 4;
+    ctx.translate(-w / 2 - 1, 0); // слева от города: справа стоят армии
+    ctx.fillStyle = "rgba(250,244,225,0.88)"; ctx.strokeStyle = "rgba(90,65,35,0.7)"; ctx.lineWidth = 1;
+    ctx.fillRect(-w / 2, -27, w, 18); ctx.strokeRect(-w / 2, -27, w, 18);
+    ctx.font = "13px 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif"; ctx.fillStyle = "#000";
+    gs.forEach((g, i) => ctx.fillText(gIcon(g), -w / 2 + 10.5 + i * 17, -17));
+    ctx.restore();
+  }
 }
 function drawArmy(a) {
   const k = view.k, [x, y] = armyPos(a), r = 11 / k;
@@ -750,7 +918,7 @@ function onHover(e) {
     const o = S.prov[h.prov].o;
     const act = tg.prov.get(h.prov);
     const stp = S.prov[h.prov];
-    html = `<b>${esc(P[h.prov].name)}</b><br><span style="color:${FK[o].color}">■</span> ${esc(FK[o].name)}${o !== S.player ? (atWar(S.player, o) ? ' · <span style="color:#ff9b8a">война</span>' : allied(S.player, o) ? ' · <span style="color:#7be07b">союз</span>' : ` · <span style="color:${relColor(rel(S.player, o))}">${relName(rel(S.player, o))}</span>`) : ""}<br>${"★".repeat(P[h.prov].w)}${stp.walls ? " · 🏰 " + WALL_NAMES[stp.walls] : ""}${PS[h.prov].length ? " · ⚓ гавань" : ""}${stp.siege ? `<br><span style="color:#b03020">Осада: ${esc(FK[stp.siege.f].name)}, год ${stp.siege.t}</span>` : ""}`;
+    html = `<b>${esc(P[h.prov].name)}</b><br><span style="color:${FK[o].color}">■</span> ${esc(FK[o].name)}${o !== S.player ? (atWar(S.player, o) ? ' · <span style="color:#ff9b8a">война</span>' : allied(S.player, o) ? ' · <span style="color:#7be07b">союз</span>' : ` · <span style="color:${relColor(rel(S.player, o))}">${relName(rel(S.player, o))}</span>`) : ""}<br>${"★".repeat(P[h.prov].w)}${stp.walls ? " · 🏰 " + WALL_NAMES[stp.walls] : ""}${PS[h.prov].length ? " · ⚓ гавань" : ""}${goodsAt(h.prov).length ? "<br>" + goodsAt(h.prov).map((g) => gIcon(g) + " " + gName(g)).join(", ") : ""}${stp.siege ? `<br><span style="color:#b03020">Осада: ${esc(FK[stp.siege.f].name)}, год ${stp.siege.t}</span>` : ""}`;
     if (act) html += `<br><i>${{ move: "идти сюда", attack: "атаковать", siege: "осада или штурм", relieve: "снять осаду", merge: "соединить армии", dock: "войти в гавань", land: "высадить десант", unload: "высадить армию" }[act]}</i>`;
   } else if (h.sea >= 0) {
     const fl = S.fleets.filter((x) => x.s === h.sea);
@@ -1058,7 +1226,7 @@ async function aiTurn(f) {
   await aiDiplomacy(f);
   if (Math.random() < 0.07 && warsOf(f).length < 2) {
     const defPow = (g) => factionPower(g) + alliesOf(g).filter((c) => c !== f).reduce((t, c) => t + factionPower(c) * 0.5, 0);
-    const cands = neighborFactions(f).filter((g) => !atWar(f, g) && !allied(f, g) && rel(f, g) < 20 && myPow > defPow(g) * 1.4 * (1 + Math.max(0, rel(f, g)) / 40));
+    const cands = neighborFactions(f).filter((g) => !atWar(f, g) && !allied(f, g) && rel(f, g) < 20 && myPow > defPow(g) * 1.4 * (1 + Math.max(0, rel(f, g)) / 40) * (trading(f, g) ? 1.25 : 1));
     if (cands.length) {
       const g = cands.sort((x, y) => defPow(x) + rel(f, x) * 30 - defPow(y) - rel(f, y) * 30)[0];
       await declareWar(f, g);
@@ -1075,7 +1243,7 @@ async function aiTurn(f) {
     let army = armiesAt(pi).find((x) => x.f === f);
     if (army && army.units.length >= MAX_UNITS - 2) continue;
     const ri = Math.floor(Math.random() * ro.length);
-    const cost = costOf(f, ri);
+    const cost = priceOf(f, ri);
     if (S.gold[f] < cost + 200) break;
     S.gold[f] -= cost;
     if (!army) army = newArmy(f, pi, [], false);
@@ -1087,8 +1255,8 @@ async function aiTurn(f) {
   if (nv.length && coastal.length && shipsN < clamp(coastal.length * 2, 2, 14) && S.gold[f] > 900 && Math.random() < 0.35) {
     const pi = coastal.includes(my[0]) ? my[0] : pick(coastal);
     const ri = Math.floor(Math.random() * nv.length);
-    if (S.gold[f] >= shipCost(f, ri) + 300) {
-      S.gold[f] -= shipCost(f, ri);
+    if (S.gold[f] >= shipPrice(f, ri) + 300) {
+      S.gold[f] -= shipPrice(f, ri);
       let fl = S.fleets.find((x) => x.f === f && x.p === pi && x.ships.length < MAX_SHIPS);
       if (!fl) { fl = { id: S.nextId++, f, p: pi, s: -1, ships: [], mp: 0, cargo: null }; S.fleets.push(fl); }
       fl.ships.push(makeShip(f, ri));
@@ -1217,10 +1385,19 @@ async function endTurn() {
     S.gold[f.key] += income(f.key);
     if (S.gold[f.key] < 0 && f.key !== S.player) { const a = pick(armiesOf(f.key)); if (a) a.units.pop(); S.gold[f.key] = 0; }
   }
+  // перерезанные и восстановленные пути игрока
+  S.cut ||= {};
+  for (const g of tradersOf(S.player)) {
+    const ok = !!deal(S.player, g).path;
+    if (!ok && !S.cut[g]) log(`Торговый путь к державе ${FK[g].name} перерезан — доход с договора не идёт`, "war");
+    if (ok && S.cut[g]) log(`Торговый путь к державе ${FK[g].name} снова открыт`, "good");
+    S.cut[g] = ok ? 0 : 1;
+  }
+  const fed = {};
   if (S.gold[S.player] < 0) log("Казна пуста! Содержание войск и флота больше дохода — распустите часть.", "war");
   for (const a of S.armies) {
     a.moved = false;
-    if (a.p >= 0 && S.prov[a.p].o === a.f && !S.prov[a.p].siege) for (const u of a.units) u.men = Math.min(u.max, Math.round(u.men + u.max * 0.12));
+    if (a.p >= 0 && S.prov[a.p].o === a.f && !S.prov[a.p].siege) for (const u of a.units) u.men = Math.min(u.max, Math.round(u.men + u.max * ((fed[a.f] ??= hasGood(a.f, "grain")) ? 0.18 : 0.12)));
   }
   for (const fl of S.fleets) {
     fl.mp = FLEET_MP;
@@ -1272,20 +1449,25 @@ async function endTurn() {
 // ---------------- интерфейс ----------------
 function renderTop() {
   const f = FK[S.player];
-  const inc = income(S.player);
-  $("top").innerHTML = `<span class="fl" style="background:${f.color}"></span><span class="nm">${esc(f.name)}</span>
+  const inc = income(S.player), b = budget(S.player);
+  const bt = [`Налоги: +${b.tax}`, `Роскошь (видов: ${luxCount(S.player)}): +${b.lux}`, `Рудники: +${b.mines}`, `Торговля: +${b.trade}`, `Пошлины с чужих караванов: +${b.toll}`, `Содержание войск и флота: −${b.up}`].join("\n");
+  $("top").innerHTML = `<span class="fl" style="background:${f.color}"></span><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span>
     <span class="st">📅 ${fmtYear(S.year)}</span>
-    <span class="st">💰 ${S.gold[S.player]} <span style="color:${inc >= 0 ? "#9be29b" : "#ff9b8a"}">(${inc >= 0 ? "+" : ""}${inc})</span></span>
-    <span class="st">🏛 ${provsOf(S.player).length} пров.</span>
-    <span class="st">⛵ ${fleetsOf(S.player).reduce((t, x) => t + x.ships.length, 0)} кор.</span>
-    <span class="st">⚔ войны: ${warsOf(S.player).map((g) => esc(FK[g].name)).join(", ") || "нет"}</span>
-    ${alliesOf(S.player).length ? `<span class="st">🤝 союзы: ${alliesOf(S.player).map((g) => esc(FK[g].name)).join(", ")}</span>` : ""}
+    <span class="st" title="${bt}">💰 ${S.gold[S.player]} <span style="color:${inc >= 0 ? "#9be29b" : "#ff9b8a"}">(${inc >= 0 ? "+" : ""}${inc})</span></span>
+    <span class="st opt" title="Провинции">🏛 ${provsOf(S.player).length}<span class="lbl"> пров.</span></span>
+    <span class="st opt" title="Корабли">⛵ ${fleetsOf(S.player).reduce((t, x) => t + x.ships.length, 0)}<span class="lbl"> кор.</span></span>
+    <span class="st long opt" title="Войны: ${warsOf(S.player).map((g) => esc(FK[g].name)).join(", ") || "нет"}">⚔ <span class="lbl">войны: </span>${warsOf(S.player).map((g) => esc(FK[g].name)).join(", ") || "нет"}</span>
+    ${alliesOf(S.player).length ? `<span class="st long opt" title="Союзы: ${alliesOf(S.player).map((g) => esc(FK[g].name)).join(", ")}">🤝 <span class="lbl">союзы: </span>${alliesOf(S.player).map((g) => esc(FK[g].name)).join(", ")}</span>` : ""}
     <span class="sp"></span>
-    <button id="powBtn">🤝 Дипломатия</button>
+    <button id="tradeBtn" title="Торговля: договоры, товары, партнёры">🐪 <span class="lbl">Торговля </span>+${b.trade + b.toll}</button>
+    <button id="pathBtn" title="Показать на карте товары и торговые пути" ${showPaths ? 'class="primary"' : ""}>🗺 <span class="lbl">Пути</span></button>
+    <button id="powBtn" title="Дипломатия">🤝 <span class="lbl">Дипломатия</span></button>
     <button id="menuBtn">Меню</button>
     <button id="endBtn" class="primary">Конец хода ▶</button>`;
   $("endBtn").onclick = endTurn;
   $("powBtn").onclick = showPowers;
+  $("tradeBtn").onclick = tradeModal;
+  $("pathBtn").onclick = () => { showPaths = !showPaths; renderTop(); draw(); };
   $("menuBtn").onclick = async () => {
     const v = await modal("<h2>Меню</h2><p>Игра сохраняется автоматически.</p>", [{ t: "Закрыть", v: 0 }, { t: "Новая игра", v: 1, cls: "danger" }]);
     if (v === 1) { localStorage.removeItem(SAVE); location.reload(); }
@@ -1307,20 +1489,23 @@ function renderSide() {
     <div class="row"><span>Стены</span><span>${st.walls ? "🏰 " : ""}${WALL_NAMES[st.walls]}</span></div>
     ${st.siege ? `<div class="row" style="color:#ff9b8a"><span>Осада</span><span>${esc(FK[st.siege.f].name)}, год ${st.siege.t} из ~${holdYears(st.walls)}</span></div>` : ""}
     <div class="row"><span>Гавань</span><span>${PS[i].length ? "⚓ " + PS[i].map((z) => SEA[z].name).join(", ") : "нет"}</span></div>
-    <div class="row"><span>Доход</span><span>${40 + p.w * 90 + st.lvl * 60 + (PS[i].length ? 30 : 0)} в год</span></div>`;
+    <div class="row" style="gap:10px"><span>Товары</span><span style="text-align:right">${gList(goodsAt(i))}</span></div>
+    ${st.mkt ? '<div class="row"><span>Рынок</span><span>🐪 есть</span></div>' : ""}
+    <div class="row"><span>Доход</span><span>${provIncome(i) + mineIncome(i)} в год</span></div>`;
   const here = armiesAt(i), fl = S.fleets.filter((x) => x.p === i);
   if (here.length || fl.length) h += `<div class="sec"><b>Войска и флот</b>${here.map((a) => `<div class="row"><a href="#" data-army="${a.id}" style="color:#ffe08a">${esc(FK[a.f].name)}: ${a.units.length} отрядов${a.gen ? " · " + esc(a.gen.name) : ""}</a><span>сила ${Math.round(armyPower(a))}</span></div>`).join("")}${fl.map((x) => `<div class="row"><a href="#" data-fleet="${x.id}" style="color:#9fd4ff">⛵ флот: ${x.ships.length} кораблей</a><span>сила ${Math.round(shipsPower(x.f, x.ships))}</span></div>`).join("")}</div>`;
   if (mine) {
-    const cost = 400 * (st.lvl + 1);
-    const wcost = 350 * (st.walls + 1);
+    const cost = devPrice(S.player, st);
+    const wcost = wallPrice(S.player, st);
     h += `<div class="sec"><b>Строительство</b><div class="row"><span>Развить город → ур. ${st.lvl + 1}</span><button id="devBtn" ${st.lvl >= 3 || st.dev || S.gold[S.player] < cost ? "disabled" : ""}>${st.lvl >= 3 ? "максимум" : cost + " 💰"}</button></div>
-      <div class="row"><span>${st.walls >= 3 ? "Стены: максимум" : `Стены → ${WALL_NAMES[st.walls + 1]}`}</span><button id="wallBtn" ${st.walls >= 3 || st.wb || st.siege || S.gold[S.player] < wcost ? "disabled" : ""}>${st.walls >= 3 ? "—" : wcost + " 💰"}</button></div></div>`;
+      <div class="row"><span>${st.walls >= 3 ? "Стены: максимум" : `Стены → ${WALL_NAMES[st.walls + 1]}`}</span><button id="wallBtn" ${st.walls >= 3 || st.wb || st.siege || S.gold[S.player] < wcost ? "disabled" : ""}>${st.walls >= 3 ? "—" : wcost + " 💰"}</button></div>
+      <div class="row"><span title="+1 торговый договор для державы и +25 💰 в год">Рынок <span class=muted>(+1 договор, +25 💰)</span></span><button id="mktBtn" ${st.mkt || st.siege || S.gold[S.player] < marketCost ? "disabled" : ""}>${st.mkt ? "построен" : marketCost + " 💰"}</button></div></div>`;
     const ro = rosterOf(S.player);
     const army = here.find((a) => a.f === S.player);
     const full = army && army.units.length >= MAX_UNITS;
     h += `<div class="sec"><b>Найм войск</b> <span class=muted>(до 2 в год${st.rec ? `, нанято ${st.rec}` : ""})</span><ul class="ulist">`;
     ro.forEach(([n, c, ov], ri) => {
-      const s = { ...CLASSES[c], ...(ov || {}) }, cst = costOf(S.player, ri);
+      const s = { ...CLASSES[c], ...(ov || {}) }, cst = priceOf(S.player, ri);
       h += `<li><span title="атака ${s.atk}, защита ${s.def}${s.rng ? ", стрельба " + s.rng : ""}, мораль ${s.mor}">${icon(c)} ${esc(n)} <span class=muted>×${s.men}</span></span><button data-rec="${ri}" ${S.gold[S.player] < cst || st.rec >= 2 || full ? "disabled" : ""}>${cst} 💰</button></li>`;
     });
     h += `</ul></div>`;
@@ -1330,7 +1515,7 @@ function renderSide() {
       const sfull = myFl && myFl.ships.length >= MAX_SHIPS;
       h += `<div class="sec"><b>Верфь</b> <span class=muted>(до 2 кораблей в год)</span><ul class="ulist">`;
       nv.forEach(([n, c, ov], ri) => {
-        const s = { ...SHIPS[c], ...(ov || {}) }, cst = shipCost(S.player, ri);
+        const s = { ...SHIPS[c], ...(ov || {}) }, cst = shipPrice(S.player, ri);
         h += `<li><span title="корпус ${s.hull}, экипаж ${s.crew}, таран ${s.ram}, абордаж ${s.board}${s.rng ? ", стрелки " + s.rng : ""}, скорость ${s.spd}">⛵ ${esc(n)}</span><button data-ship="${ri}" ${S.gold[S.player] < cst || st.srec >= 2 || sfull ? "disabled" : ""}>${cst} 💰</button></li>`;
       });
       h += `</ul></div>`;
@@ -1348,8 +1533,9 @@ function renderSide() {
   bindLinks(box);
   box.querySelectorAll("[data-rec]").forEach((el) => (el.onclick = () => recruit(i, +el.dataset.rec)));
   box.querySelectorAll("[data-ship]").forEach((el) => (el.onclick = () => buildShip(i, +el.dataset.ship)));
-  if ($("wallBtn")) $("wallBtn").onclick = () => { const c = 350 * (st.walls + 1); S.gold[S.player] -= c; st.walls++; st.wb = 1; log(`${p.name}: построены ${WALL_NAMES[st.walls]}`, "good"); save(); renderAll(); };
-  if ($("devBtn")) $("devBtn").onclick = () => { const c = 400 * (st.lvl + 1); S.gold[S.player] -= c; st.lvl++; st.dev = 1; log(`${p.name}: город развит до уровня ${st.lvl}`, "good"); save(); renderAll(); };
+  if ($("wallBtn")) $("wallBtn").onclick = () => { const c = wallPrice(S.player, st); S.gold[S.player] -= c; st.walls++; st.wb = 1; log(`${p.name}: построены ${WALL_NAMES[st.walls]}`, "good"); save(); renderAll(); };
+  if ($("devBtn")) $("devBtn").onclick = () => { const c = devPrice(S.player, st); S.gold[S.player] -= c; st.lvl++; st.dev = 1; log(`${p.name}: город развит до уровня ${st.lvl}`, "good"); save(); renderAll(); };
+  if ($("mktBtn")) $("mktBtn").onclick = () => { S.gold[S.player] -= marketCost; st.mkt = 1; log(`${p.name}: открыт рынок — можно заключить ещё один торговый договор`, "good"); save(); renderAll(); };
   if ($("dipBtn")) $("dipBtn").onclick = () => diploModal(st.o);
 }
 function bindLinks(box) {
@@ -1427,7 +1613,7 @@ function renderSea(box, z) {
   bindLinks(box);
 }
 function recruit(pi, ri) {
-  const cost = costOf(S.player, ri);
+  const cost = priceOf(S.player, ri);
   if (S.gold[S.player] < cost || S.prov[pi].rec >= 2) return;
   let army = armiesAt(pi).find((a) => a.f === S.player);
   if (army && army.units.length >= MAX_UNITS) return;
@@ -1437,7 +1623,7 @@ function recruit(pi, ri) {
   save(); renderAll();
 }
 function buildShip(pi, ri) {
-  const cost = shipCost(S.player, ri);
+  const cost = shipPrice(S.player, ri);
   if (S.gold[S.player] < cost || S.prov[pi].srec >= 2) return;
   let fl = S.fleets.find((x) => x.f === S.player && x.p === pi);
   if (fl && fl.ships.length >= MAX_SHIPS) return;
@@ -1454,19 +1640,21 @@ async function diploModal(g) {
     const acted = S.dipT[g] === S.year;
     const gift = Math.min(500, Math.max(150, Math.round(income(g) * 0.6 / 50) * 50));
     const enemiesForCall = warsOf(me).filter((e) => e !== g && !atWar(g, e) && !allied(g, e));
-    const f = FK[g];
+    const f = FK[g], dl = deal(me, g);
     const html = `<h2><span style="color:${f.color}">■</span> ${esc(f.name)}</h2><p class=muted>${esc(f.note)}</p>
       <table class=t>
         <tr><td>Статус</td><td style="color:${war ? "#ff9b8a" : ally ? "#7be07b" : "#ddd"}">${war ? `война с ${fmtYear(S.wars[warKey(me, g)])}` : ally ? "🤝 союз" : "мир"}${tr ? " · 📜 торговый договор" : ""}</td></tr>
         <tr><td>Отношения к вам</td><td><span class="bar" style="width:120px"><i style="width:${(v + 100) / 2}%;background:${relColor(v)}"></i></span> <span style="color:${relColor(v)}">${relName(v)} (${Math.round(v)})</span></td></tr>
         <tr><td>Сила</td><td>${Math.round(factionPower(g))} · ваша ${Math.round(factionPower(me))} · провинций ${provsOf(g).length}</td></tr>
         <tr><td>Союзники</td><td>${alliesOf(g).map((c) => esc(FK[c].name)).join(", ") || "нет"}</td></tr>
+        <tr><td>Торговля</td><td>${war ? "невозможна: война" : `${tr ? "" : "<span class=muted>если подписать договор:</span><br>"}вы продаёте: ${gList(dl.give)}<br>вы получаете: ${gList(dl.get)}<br>${dl.path ? `доход <b>+${dl.inc} 💰</b> в год · ${esc(routeText(dl.path))}` : '<span style="color:#ff9b8a">нет пути: он перерезан войной или слишком далёк</span>'}`}</td></tr>
         <tr><td>Воюет с</td><td>${warsOf(g).map((c) => esc(FK[c].name)).join(", ") || "ни с кем"}</td></tr>
       </table>
       <p class=muted style="margin-top:8px">${acted ? "В этом году вы уже вели переговоры с этой державой." : "Одно предложение в год. Отношения растут от подарков, торговли и общих врагов, падают от войн и соседства."}</p>`;
     const b = [{ t: "Закрыть", v: "close" }];
     if (!acted && S.gold[me] >= gift) b.push({ t: `🎁 Подарок ${gift} 💰`, v: "gift" });
-    if (!war && !tr && !acted) b.push({ t: "📜 Торговля", v: "trade" });
+    if (tr && !ally) b.push({ t: "Разорвать торговлю", v: "untrade" });
+    if (!war && !tr && !acted && dl.path) b.push({ t: "📜 Торговля", v: "trade" });
     if (!war && !ally && !acted) b.push({ t: "🤝 Союз", v: "ally", cls: "primary" });
     if (ally && enemiesForCall.length && !acted) b.push({ t: "⚔ Позвать в войну", v: "call", cls: "primary" });
     if (ally) b.push({ t: "Расторгнуть союз", v: "break" });
@@ -1477,13 +1665,16 @@ async function diploModal(g) {
     let msg = "";
     if (c === "war") { await askWar(g, FK[g].name); save(); renderAll(); continue; }
     if (c === "break") { breakAlliance(me, g, "расторгнут вами"); save(); renderAll(); continue; }
+    if (c === "untrade") { delete S.trade[warKey(me, g)]; addRel(me, g, -8); log(`Торговый договор с державой ${f.name} расторгнут`); save(); renderAll(); continue; }
+    if (c === "trade" && tradersOf(me).length >= tradeCap(me)) { await modal(`<h2>Нет свободных купцов</h2><p>Занято договоров: ${tradersOf(me).length} из ${tradeCap(me)}. Постройте рынок в одной из провинций (${marketCost} 💰) — он даёт ещё один договор.</p>`, [{ t: "Понятно" }]); continue; }
     S.dipT[g] = S.year;
     if (c === "gift") {
       S.gold[me] -= gift; const d = clamp(Math.round(gift / (income(g) + 150) * 30), 6, 25); addRel(me, g, d);
       msg = `Держава ${f.name} с благодарностью приняла дары. Отношения +${d}.`;
     } else if (c === "trade") {
-      if (v >= 5 || (v >= -15 && Math.random() < 0.4)) { S.trade[warKey(me, g)] = S.year; addRel(me, g, 5); log(`Торговый договор с державой ${f.name}`, "good"); msg = `Договор подписан. Доход: +${30 + Math.min(60, provsOf(g).length * 4)} 💰 в год обеим сторонам.`; }
-      else { msg = `Отказ: держава ${f.name} не доверяет вам (нужны хотя бы ровные отношения, 5+).`; }
+      const need = 5 - Math.min(15, Math.round(deal(g, me).inc / 8)); // чем выгоднее им, тем охотнее
+      if (v >= need || (v >= need - 15 && Math.random() < 0.4)) { signTrade(me, g); msg = `Договор подписан. Ваш доход: +${dl.inc} 💰 в год.`; }
+      else { msg = `Отказ: держава ${f.name} не доверяет вам (отношения ${Math.round(v)}, нужно ${need}+). Помогут подарки.`; }
     } else if (c === "ally") {
       const common = warsOf(g).some((e) => atWar(me, e));
       const blocked = alliesOf(g).find((x) => atWar(me, x)) || warsOf(me).find((x) => allied(g, x));
@@ -1516,6 +1707,32 @@ async function showPowers() {
   const h = `<h2>Державы мира (${rows.length})</h2><p class=muted>Нажмите «🤝», чтобы вести переговоры с любой державой.</p><table class=t><tr><th></th><th>Держава</th><th>Пров.</th><th>Сила</th><th>С вами</th><th>Отношения</th><th></th></tr>
     ${rows.map((r) => { const v = rel(S.player, r.f.key), me = r.f.key === S.player; return `<tr><td><b style="color:${r.f.color}">■</b></td><td>${esc(r.f.name)}${me ? " <b>(вы)</b>" : ""}<div class=muted>${alliesOf(r.f.key).length ? "союзы: " + alliesOf(r.f.key).map((c) => esc(FK[c].name)).join(", ") : ""}</div></td><td>${r.n}</td><td>${r.pw}</td><td>${me ? "" : st(r.f.key)}</td><td>${me ? "" : `<span style="color:${relColor(v)}">${relName(v)} ${Math.round(v)}</span>`}</td><td>${me ? "" : `<button data-dip="${r.f.key}">🤝</button>`}</td></tr>`; }).join("")}</table>`;
   const p = modal(h, [{ t: "Закрыть" }]);
+  $("mbox").querySelectorAll("[data-dip]").forEach((el) => (el.onclick = () => { $("modal").classList.remove("on"); diploModal(el.dataset.dip); }));
+  await p;
+}
+// ---------------- окно торговли ----------------
+async function tradeModal() {
+  const me = S.player, t = trade(), own = t.own(me), imp = t.imp[me] || new Map(), b = budget(me);
+  const mine = tradersOf(me).filter(alive).map((g) => [g, deal(me, g)]).sort((x, y) => y[1].inc - x[1].inc);
+  const free = FACTIONS.map((f) => f.key).filter((g) => g !== me && alive(g) && !atWar(me, g) && !trading(me, g)).map((g) => [g, deal(me, g)]).filter(([, d]) => d.path);
+  const score = ([, d]) => d.inc + d.get.filter((g) => !hasGood(me, g)).length * 12;
+  free.sort((x, y) => score(y) - score(x));
+  const goodRow = (g) => `<tr><td style="white-space:nowrap">${gIcon(g)} ${esc(gName(g))}</td><td>${own.has(g) ? `своё: ${own.get(g)} пров.` : imp.has(g) ? `привозит ${esc(FK[imp.get(g)].name)}` : '<span class=muted>нет</span>'}</td><td class=muted>${esc(GOODS[g][4])}</td></tr>`;
+  const keys = Object.keys(GOODS), have = keys.filter((g) => hasGood(me, g)), miss = keys.filter((g) => !hasGood(me, g));
+  const icons = (l) => l.map((g) => `<span title="${esc(gName(g))}">${gIcon(g)}</span>`).join(" ") || "—";
+  const row = ([g, d], on) => `<tr><td><b style="color:${FK[g].color}">■</b> ${esc(FK[g].name)}<div class=muted>${d.path ? esc(routeText(d.path)) : '<span style="color:#ff9b8a">путь перерезан — дохода нет</span>'}</div></td><td>${icons(d.give)}</td><td>${icons(d.get)}</td><td style="white-space:nowrap">${d.path ? "+" + d.inc : on ? "0" : ""} 💰</td><td><button data-dip="${g}">🤝</button></td></tr>`;
+  const head = "<tr><th>Держава и путь</th><th>Продаём</th><th>Получаем</th><th>Доход</th><th></th></tr>";
+  const p = modal(`<h2>🐪 Торговля</h2>
+    <p>Договоры: <b>+${b.trade} 💰</b> · пошлины с чужих караванов: <b>+${b.toll} 💰</b> · рудники: <b>+${b.mines} 💰</b> · роскошь: <b>+${b.lux} 💰</b></p>
+    <h3 style="color:var(--gold);margin:10px 0 4px">Ваши договоры: ${tradersOf(me).length} из ${tradeCap(me)}</h3>
+    ${mine.length ? `<table class=t>${head}${mine.map((r) => row(r, 1)).join("")}</table>` : "<p class=muted>Пока нет. Выберите партнёра ниже.</p>"}
+    <p class=muted>Каждый рынок (${marketCost} 💰, строится в провинции) даёт ещё один договор. Вражеский флот в море и вражеские земли перерезают путь; ваш флот в том же море его охраняет.</p>
+    <h3 style="color:var(--gold);margin:14px 0 4px">Самые выгодные новые партнёры</h3>
+    <table class=t>${head}${free.slice(0, 8).map((r) => row(r, 0)).join("")}</table>
+    <h3 style="color:var(--gold);margin:14px 0 4px">Ваши товары</h3>
+    <table class=t>${have.map(goodRow).join("")}</table>
+    ${miss.length ? `<p class=muted style="margin-top:8px">Чего не хватает: ${miss.map((g) => gIcon(g) + " " + esc(gName(g))).join(", ")}</p>` : ""}`, [{ t: "Закрыть" }]);
+  $("mbox").scrollTop = 0;
   $("mbox").querySelectorAll("[data-dip]").forEach((el) => (el.onclick = () => { $("modal").classList.remove("on"); diploModal(el.dataset.dip); }));
   await p;
 }
@@ -1568,7 +1785,7 @@ function startGame() {
   renderAll();
 }
 
-window.__game = { get S() { return S; }, get P() { return P; }, get SEA() { return SEA; }, get NB() { return NB; }, get PS() { return PS; }, attack, endTurn, selectArmy, selectFleet, orderMove, orderSail, seaBattle, diploModal, rel, allied, declareWar };
+window.__game = { get S() { return S; }, get P() { return P; }, get SEA() { return SEA; }, get NB() { return NB; }, get PS() { return PS; }, attack, endTurn, selectArmy, selectFleet, orderMove, orderSail, seaBattle, diploModal, rel, allied, declareWar, trade, deal, budget, income, tradeModal, routeText, provsOf, tradersOf, newGame, startGame, trading, hasGood };
 
 (async () => {
   try {
