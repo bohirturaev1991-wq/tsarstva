@@ -802,6 +802,11 @@ function draw() {
   // флоты и армии
   for (const fl of S.fleets) drawFleet(fl);
   for (const a of S.armies) if (a.p >= 0) drawArmy(a);
+  if (tut && TUT[tut.i].ring && !sel.army && myArmy()) {
+    const [x, y] = armyPos(myArmy()), big = Math.floor(Date.now() / 350) % 2;
+    ctx.beginPath(); ctx.arc(x, y, (big ? 24 : 18) / k, 0, 7); ctx.lineWidth = 7 / k; ctx.strokeStyle = "rgba(40,20,0,0.6)"; ctx.stroke();
+    ctx.lineWidth = 4 / k; ctx.strokeStyle = "#ffe14d"; ctx.stroke();
+  }
 }
 // Товары у городов и торговые пути
 function drawTrade() {
@@ -960,7 +965,7 @@ function selectArmy(a) {
     tg.prov.set(j, o === S.player ? (besiegers(j).some((b) => b.f !== S.player) ? "relieve" : armiesAt(j).some((x) => x.f === S.player) ? "merge" : "move") : S.prov[j].siege && S.prov[j].siege.f === S.player ? "merge" : S.prov[j].walls ? "siege" : "attack");
   }
   renderSide(); draw();
-  hint(a.f === S.player ? (a.moved ? "Эта армия уже ходила в этом году" : "Выберите соседнюю провинцию. В другие земли за морем — на флоте (кнопка «Погрузить»)") : "");
+  hint(a.f === S.player ? (a.moved ? "Эта армия уже ходила в этом году" : "Щёлкните подсвеченную провинцию: белая — перейти, красная — напасть. За море — на флоте") : "");
 }
 function selectFleet(fl) {
   clearSel();
@@ -1462,11 +1467,13 @@ function renderTop() {
     <button id="tradeBtn" title="Торговля: договоры, товары, партнёры">🐪 <span class="lbl">Торговля </span>+${b.trade + b.toll}</button>
     <button id="pathBtn" title="Показать на карте товары и торговые пути" ${showPaths ? 'class="primary"' : ""}>🗺 <span class="lbl">Пути</span></button>
     <button id="powBtn" title="Дипломатия">🤝 <span class="lbl">Дипломатия</span></button>
+    <button id="helpBtn" title="Как играть">❓<span class="lbl"> Как играть</span></button>
     <button id="menuBtn">Меню</button>
     <button id="endBtn" class="primary">Конец хода ▶</button>`;
   $("endBtn").onclick = endTurn;
   $("powBtn").onclick = showPowers;
-  $("tradeBtn").onclick = tradeModal;
+  $("tradeBtn").onclick = () => { if (tut) tut.b.trade = 1; tradeModal(); };
+  $("helpBtn").onclick = helpModal;
   $("pathBtn").onclick = () => { showPaths = !showPaths; renderTop(); draw(); };
   $("menuBtn").onclick = async () => {
     const v = await modal("<h2>Меню</h2><p>Игра сохраняется автоматически.</p>", [{ t: "Закрыть", v: 0 }, { t: "Новая игра", v: 1, cls: "danger" }]);
@@ -1750,6 +1757,67 @@ function modal(html, buttons) {
   });
 }
 
+// ---------------- как играть ----------------
+const HELP = [
+  ["🗺 Карта", "Зажмите левую кнопку мыши и тяните — карта двигается. Колесо — приблизить. Правая кнопка — снять выбор. Наведите на провинцию, чтобы узнать, чья она."],
+  ["⚔ Движение и атака", "Ваши армии — кружки с <b>золотой каймой</b>, число внутри — сколько отрядов. <b style='color:#7CFC00'>Зелёная точка</b> — армия ещё может ходить в этом году.<br>1. Щёлкните свою армию — соседние провинции подсветятся.<br>2. Щёлкните <b>белую</b> — армия перейдёт, <b style='color:#ff9b8a'>красную</b> — нападёт.<br>Армия ходит раз в год и только в соседнюю провинцию."],
+  ["🏰 Города за стенами", "<b>Осада</b> — дольше, но потерь меньше: город голодает, а вы строите таран и башни. <b>Штурм</b> — сразу, но с большими потерями."],
+  ["🎖 Бой", "<b>Автобой</b> — итог сразу. <b>3D</b> — командуете сами: сначала расставьте отряды, затем нажмите кнопку начала боя.<br>Левая кнопка — выбрать отряд (рамкой — несколько, Ctrl+A — все). Правая — по земле: идти, по врагу: атаковать.<br>Камера: WASD или стрелки, Q и E — поворот, колесо — ближе. Пробел — пауза."],
+  ["⛵ Море", "Армия и флот должны стоять в одной гавани: выберите армию → «Погрузить на флот». Затем щёлкните подсвеченное море, а оттуда — подсвеченный берег, чтобы высадиться."],
+  ["🏛 Города и деньги", "Щёлкните свою провинцию: справа наём войск, развитие города, стены, рынок и верфь. Войска стоят денег каждый год — следите за доходом вверху."],
+  ["🐪 Торговля и 🤝 дипломатия", "Кнопки вверху. Договоры приносят деньги и товары, рынки дают больше договоров. С соседями можно дружить, заключать союзы и мир."],
+  ["▶ Конец хода", "Когда всё сделали, нажмите «Конец хода»: ходят остальные державы, наступает новый год, приходит доход."],
+];
+async function helpModal() {
+  const inGame = !!S && $("game").classList.contains("on");
+  const b = [{ t: "Закрыть", v: 0, cls: inGame ? "" : "primary" }];
+  if (inGame) b.unshift({ t: "🎓 Пройти обучение", v: 1, cls: "primary" });
+  const p = modal(`<h2>❓ Как играть</h2>${HELP.map(([t, x]) => `<h3 style="color:var(--gold);margin:12px 0 3px;font-size:16px">${t}</h3><div style="font-size:14px;line-height:1.5">${x}</div>`).join("")}`, b);
+  $("mbox").scrollTop = 0;
+  if ((await p) === 1) tutStart();
+}
+
+// ---------------- обучение ----------------
+// done(b) — выполнен ли шаг; b — снимок игры на начало шага; glow — какую кнопку подсветить; ring — кольцо вокруг своей армии
+const TUT_KEY = "tsarstva-tutorial";
+const myArmy = () => armiesOf(S.player).find((a) => a.p >= 0 && !a.moved && a.siege == null) || armiesOf(S.player).find((a) => a.p >= 0);
+const TUT = [
+  { t: "Осмотритесь", x: "Зажмите левую кнопку мыши на карте и потяните. Колесом можно приблизить.", done: (b) => Math.abs(view.x - b.x) + Math.abs(view.y - b.y) > 40 || view.k !== b.k },
+  { t: "Выберите армию", x: "Ваша армия — кружок с золотой каймой, сейчас вокруг неё кольцо. Щёлкните по ней.", ring: 1, done: () => sel.army && sel.army.f === S.player },
+  { t: "Сделайте ход армией", x: "Соседние провинции подсветились. Щёлкните <b>белую</b>, чтобы перейти, или <b style='color:#ff9b8a'>красную</b>, чтобы напасть. Если подсветка пропала, снова щёлкните армию. Оставить армию дома тоже можно — нажмите «Дальше».", ring: 1, done: (b) => armiesOf(S.player).filter((a) => a.moved).length > b.moved || armiesOf(S.player).length < b.armies },
+  { t: "Откройте свой город", x: "Щёлкните любую свою провинцию (золотая граница), но не по кружку армии.", done: () => !sel.army && !sel.fleet && sel.prov >= 0 && S.prov[sel.prov].o === S.player },
+  { t: "Наймите отряд или постройте что-нибудь", x: "В панели справа нажмите кнопку с ценой: наём войск, развитие города, стены или рынок.", glow: "side", done: (b) => S.gold[S.player] < b.gold },
+  { t: "Загляните в торговлю", x: "Кнопка с верблюдом вверху: ваши договоры, товары и выгодные партнёры.", glow: "tradeBtn", done: (b) => b.trade },
+  { t: "Закончите ход", x: "Нажмите «Конец хода». Походят остальные державы, наступит новый год и придёт доход. Если на вас нападут, игра спросит, как вести бой: для начала выбирайте «Автобой».", glow: "endBtn", done: (b) => S.year !== b.year && !aiRunning },
+  { t: "Готово!", x: "Теперь вы знаете основы. Морские походы, осады и бой в 3D описаны в «Как играть» — кнопка «❓» вверху.", glow: "helpBtn", last: 1, done: () => false },
+];
+let tut = null; // { i, b }
+const tutMark = (v) => { try { localStorage.setItem(TUT_KEY, v); } catch {} };
+const tutSeen = () => { try { return localStorage.getItem(TUT_KEY) === "done"; } catch { return true; } };
+function tutGo(i) {
+  if (i >= TUT.length) return tutEnd();
+  const mine = armiesOf(S.player);
+  tut = { i, b: { x: view.x, y: view.y, k: view.k, gold: S.gold[S.player], year: S.year, moved: mine.filter((a) => a.moved).length, armies: mine.length, trade: 0 } };
+  if (i === 1 && myArmy()) { view.k = Math.max(view.k, 1.1); const p = P[myArmy().p]; view.x = cv.clientWidth / 2 - p.x * view.k; view.y = cv.clientHeight / 2 - p.y * view.k; }
+  const s = TUT[i], box = $("tut");
+  box.innerHTML = `<div class="muted">Обучение · ${i + 1} из ${TUT.length}</div><b>${s.t}</b><div class="tx">${s.x}</div><div class="tb">${s.last ? "" : '<button id="tutSkip">Пропустить обучение</button>'}<button id="tutNext" class="primary">${s.last ? "Играть" : "Дальше ▸"}</button></div>`;
+  box.style.display = "block";
+  if ($("tutSkip")) $("tutSkip").onclick = tutEnd;
+  $("tutNext").onclick = () => tutGo(i + 1);
+  tutGlow(); draw();
+}
+function tutGlow() {
+  document.querySelectorAll(".tutglow").forEach((el) => el.classList.remove("tutglow"));
+  if (tut && TUT[tut.i].glow) $(TUT[tut.i].glow)?.classList.add("tutglow");
+}
+function tutStart() { clearSel(); renderSide(); tutGo(0); }
+function tutEnd() { tut = null; tutMark("done"); $("tut").style.display = "none"; tutGlow(); draw(); }
+setInterval(() => {
+  if (!tut || !S || busy || aiRunning || drag || !$("game").classList.contains("on")) return;
+  if ($("modal").classList.contains("on")) return; // сначала ответить на вопрос игры
+  if (TUT[tut.i].done(tut.b)) tutGo(tut.i + 1); else { tutGlow(); if (TUT[tut.i].ring) draw(); }
+}, 350);
+
 // ---------------- меню ----------------
 function showScreen(id) { document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("on", s.id === id)); }
 function renderMenu() {
@@ -1771,6 +1839,7 @@ function renderMenu() {
     }
     newGame(el.dataset.f); save(); startGame();
   }));
+  $("menuHelp").onclick = helpModal;
   showScreen("menu");
 }
 function startGame() {
@@ -1783,9 +1852,10 @@ function startGame() {
   view.x = cv.clientWidth / 2 - P[cap].x * view.k;
   view.y = cv.clientHeight / 2 - P[cap].y * view.k;
   renderAll();
+  if (!tutSeen()) tutStart();
 }
 
-window.__game = { get S() { return S; }, get P() { return P; }, get SEA() { return SEA; }, get NB() { return NB; }, get PS() { return PS; }, attack, endTurn, selectArmy, selectFleet, orderMove, orderSail, seaBattle, diploModal, rel, allied, declareWar, trade, deal, budget, income, tradeModal, routeText, provsOf, tradersOf, newGame, startGame, trading, hasGood };
+window.__game = { get S() { return S; }, get P() { return P; }, get SEA() { return SEA; }, get NB() { return NB; }, get PS() { return PS; }, attack, endTurn, selectArmy, selectFleet, orderMove, orderSail, seaBattle, diploModal, rel, allied, declareWar, trade, deal, budget, income, tradeModal, helpModal, get tut() { return tut; }, armyPos: (a) => { const [x, y] = armyPos(a); return [x * view.k + view.x, y * view.k + view.y]; }, provPos: (i) => [P[i].x * view.k + view.x, P[i].y * view.k + view.y], routeText, provsOf, tradersOf, newGame, startGame, trading, hasGood };
 
 (async () => {
   try {

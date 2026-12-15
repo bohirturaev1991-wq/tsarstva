@@ -80,6 +80,15 @@
   table.t td, table.t th { padding:4px 6px; border-bottom:1px solid #3e3022; text-align:left; }
   table.t th { color:var(--gold); font-weight:normal; }
 
+  /* Обучение */
+  #tut { position:absolute; left:10px; bottom:220px; width:380px; max-width:calc(100% - 20px); background:rgba(52,40,26,.98); border:2px solid var(--gold); border-radius:10px; padding:12px 14px; z-index:6; display:none; box-shadow:0 4px 18px rgba(0,0,0,.5); }
+  #tut > b { color:var(--gold); font-size:18px; display:block; margin:2px 0 4px; }
+  #tut .tx { font-size:15px; line-height:1.45; }
+  #tut .tb { display:flex; justify-content:space-between; gap:8px; margin-top:10px; }
+  #tut .tb .primary { margin-left:auto; }
+  .tutglow { animation:tutglow 1.1s infinite alternate; }
+  @keyframes tutglow { from { box-shadow:0 0 0 2px #ffd75e; } to { box-shadow:0 0 14px 5px #ffd75e; } }
+
   /* Битва */
   #battle { background:#000; }
   #battle canvas { display:block; }
@@ -113,6 +122,7 @@
     <h1>Царства древности</h1>
     <div class="sub">250 год до н. э. · выберите державу — все они существовали на самом деле</div>
     <div class="cont" id="contBox"></div>
+    <div class="cont"><button id="menuHelp">❓ Как играть</button></div>
     <div id="flist"></div>
   </div>
 </div>
@@ -123,6 +133,7 @@
   <div id="hint"></div>
   <div id="side"></div>
   <div id="log"></div>
+  <div id="tut"></div>
   <div id="tip"></div>
 </div>
 
