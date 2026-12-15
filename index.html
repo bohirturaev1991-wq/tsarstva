@@ -60,6 +60,11 @@
   #side .row { display:flex; justify-content:space-between; font-size:14px; margin:3px 0; }
   #side .sec { margin-top:12px; border-top:1px solid #4a3a28; padding-top:8px; }
   #side .sec > b { color:var(--gold); font-size:14px; }
+  .tgb { display:flex; justify-content:space-between; align-items:center; gap:8px; width:100%; margin-top:4px; padding:5px 9px; font-size:13.5px; text-align:left; }
+  .tgb small { color:#d8c8a6; font-size:12px; text-align:right; }
+  .tgb.foe { background:linear-gradient(#7a2a21,#521a14); border-color:#c0392b; }
+  .tgb.neu { background:linear-gradient(#6a4a24,#463016); border-color:#b8701f; }
+  #toast { position:fixed; left:50%; transform:translateX(-50%); bottom:40px; background:#2f6b38; color:#fff; border:1px solid #7be07b; border-radius:8px; padding:9px 20px; font-size:15px; z-index:60; display:none; }
   .ulist { list-style:none; padding:0; margin:6px 0 0; }
   .ulist li { display:flex; justify-content:space-between; align-items:center; font-size:13.5px; padding:3px 0; border-bottom:1px dotted #3e3022; gap:6px; }
   .ulist li button { padding:2px 8px; font-size:12px; }
@@ -69,7 +74,7 @@
   #log div { margin:2px 0; }
   #log .war { color:#ff9b8a; }
   #log .good { color:#9be29b; }
-  #hint { position:absolute; left:50%; transform:translateX(-50%); top:58px; background:rgba(28,21,15,.92); border:1px solid #6b5233; padding:6px 14px; border-radius:8px; font-size:14px; z-index:5; display:none; }
+  #hint { position:absolute; left:calc(50% - 175px); transform:translateX(-50%); top:58px; max-width:calc(100% - 390px); background:rgba(28,21,15,.92); border:1px solid #6b5233; padding:6px 14px; border-radius:8px; font-size:14px; z-index:5; display:none; }
   #tip { position:fixed; z-index:20; pointer-events:none; background:rgba(250,244,228,.97); color:#2b1d10; border:1px solid #8a6d45; border-radius:6px; padding:5px 9px; font-size:13px; line-height:1.4; display:none; box-shadow:0 2px 8px rgba(0,0,0,.35); max-width:300px; }
   #modal { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; align-items:center; justify-content:center; z-index:50; }
   #modal.on { display:flex; }
@@ -108,6 +113,8 @@
   #bLabels { position:absolute; inset:0; pointer-events:none; z-index:2; overflow:hidden; }
   .ul { position:absolute; transform:translate(-50%,-100%); font-size:12px; padding:1px 5px; border-radius:4px; border:1px solid #000; color:#fff; white-space:nowrap; text-shadow:0 1px 2px #000; }
   .ul.sel { border-color:#fff; box-shadow:0 0 6px #fff; }
+  .ul.tgt { box-shadow:0 0 0 2px #ff3b2a, 0 0 8px #ff3b2a; }
+  .ul.aim { box-shadow:0 0 0 3px #ffe14d, 0 0 12px #ff3b2a; transform:translate(-50%,-100%) scale(1.25); }
   .ul.rout { background:#8e2b22 !important; }
   #bMsg { position:absolute; top:52px; left:50%; transform:translateX(-50%); background:rgba(20,15,10,.9); border:1px solid #6b5233; padding:8px 16px; border-radius:8px; z-index:3; font-size:14px; text-align:center; }
   #bHelp { position:absolute; right:10px; top:52px; background:rgba(20,15,10,.85); border:1px solid #5a4530; padding:8px 10px; border-radius:8px; z-index:3; font-size:12px; color:var(--muted); line-height:1.5; }
@@ -141,10 +148,12 @@
   <div id="bTop"></div>
   <div id="bLabels"></div>
   <div id="bMsg"></div>
-  <div id="bHelp">ЛКМ — выбрать отряд (рамкой — несколько)<br>ПКМ по земле — идти · ПКМ по врагу — атаковать<br>WASD / стрелки — камера · колесо — приблизить<br>Q / E — повернуть · Ctrl+A — все войска<br>Пробел — пауза</div>
+  <div id="bHelp">ЛКМ — выбрать отряд (рамкой — несколько)<br>Щелчок по врагу — атаковать · ПКМ по земле — идти<br>WASD / стрелки — камера · колесо — приблизить<br>Q / E — повернуть · Ctrl+A — все войска<br>Пробел — пауза</div>
   <div id="selbox"></div>
   <div id="bCards"></div>
 </div>
+
+<div id="toast"></div>
 
 <div id="modal"><div class="box" id="mbox"></div></div>
 

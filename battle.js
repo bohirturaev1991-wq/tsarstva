@@ -310,7 +310,7 @@ class Battle {
       md: (e) => { this.mouse = { b: e.button, x: e.clientX, y: e.clientY, moved: false, yaw: this.cam.yaw, pitch: this.cam.pitch }; },
       mm: (e) => {
         const m = this.mouse;
-        if (!m) return;
+        if (!m) { this.aim = e.target === cv ? this.aimAt(e) : null; cv.style.cursor = this.aim ? "crosshair" : ""; return; }
         const dx = e.clientX - m.x, dy = e.clientY - m.y;
         if (Math.abs(dx) + Math.abs(dy) > 6) m.moved = true;
         if (!m.moved) return;
@@ -383,24 +383,42 @@ class Battle {
     }
     return best;
   }
+  // Враг под мышкой: по подписи, по самому отряду или рядом с ним
+  aimAt(e) {
+    if (this.phase !== "fight" || !this.units.some((u) => u.sel && this.active(u))) return null;
+    let best = null, bd = 1e9;
+    for (const u of this.units) {
+      if (u.side !== 1 || u.gone || u.hp <= 0) continue; // бегущих тоже можно преследовать
+      const el = this.labels.get(u), p = this.screen(u.x, this.H(u.x, u.z) + 1, u.z);
+      if (el && el.style.display !== "none") {
+        const lx = Math.abs(e.clientX - parseFloat(el.style.left)), ly = parseFloat(el.style.top) - e.clientY;
+        if (lx < 42 && ly > -6 && ly < 28 && lx * 0.3 < bd) { bd = lx * 0.3; best = u; }
+      }
+      if (p) { const d = Math.hypot(p.x - e.clientX, p.y - e.clientY); if (d < 34 && d < bd) { bd = d; best = u; } }
+    }
+    if (best) return best;
+    const g = this.groundPoint(e), u = g && this.unitAt(g, 1);
+    return u && u.hp > 0 ? u : null;
+  }
+  orderAttack(enemy) {
+    for (const u of this.units) if (u.sel && this.active(u)) u.order = { type: "attack", target: enemy };
+    this.marker(enemy.x, enemy.z, 0xff4444);
+  }
   leftClick(e) {
     const p = this.groundPoint(e);
     if (!p) return;
-    const u = this.unitAt(p, 0);
+    const u = this.unitAt(p, 0), foe = u && this.active(u) ? null : this.aimAt(e);
+    if (foe) { this.orderAttack(foe); return; }
     if (!e.shiftKey) this.units.forEach((x) => (x.sel = false));
     if (u && this.active(u)) u.sel = e.shiftKey ? !u.sel : true;
   }
   rightClick(e) {
+    const foe = this.aimAt(e);
+    if (foe) { this.orderAttack(foe); return; }
     const p = this.groundPoint(e);
     if (!p) return;
     const sel = this.units.filter((u) => u.sel && this.active(u));
     if (!sel.length) return;
-    const enemy = this.phase === "fight" ? this.unitAt(p, 1) : null;
-    if (enemy && !enemy.gone) {
-      for (const u of sel) u.order = { type: "attack", target: enemy };
-      this.marker(enemy.x, enemy.z, 0xff4444);
-      return;
-    }
     let px = p.x, pz = p.z;
     if (this.phase === "deploy") pz = Math.max(pz, this.deployMin);
     const cx = sel.reduce((t, u) => t + u.x, 0) / sel.length, cz = sel.reduce((t, u) => t + u.z, 0) / sel.length;
@@ -731,6 +749,7 @@ class Battle {
     const d = this.dummy || (this.dummy = new THREE.Object3D());
     const M = this.M;
     const runDt = this.paused || this.phase === "end" ? 0 : dt * this.speed;
+    const aimed = new Set(this.units.filter((u) => u.sel && u.order && u.order.type === "attack").map((u) => u.order.target));
     for (const u of this.units) {
       const alive = u.gone && !u.routing ? 0 : Math.min(u.nf, Math.ceil(this.alive(u) / u.ratio - 1e-6));
       const visible = u.gone ? 0 : alive;
@@ -776,6 +795,7 @@ class Battle {
         el.style.display = "block"; el.style.left = p.x + "px"; el.style.top = p.y + "px";
         el.textContent = `${u.icon} ${this.alive(u)}${u.routing ? " · бегут" : u.climbing ? " · на стену!" : ""}`;
         el.classList.toggle("sel", !!u.sel); el.classList.toggle("rout", u.routing);
+        el.classList.toggle("aim", this.aim === u); el.classList.toggle("tgt", aimed.has(u));
       } else el.style.display = "none";
       const card = this.cards.get(u);
       if (card) {
@@ -886,7 +906,7 @@ class Battle {
       this.scene.add(g);
       this.engines.push({ type: "tower", x, z: as * 82, mesh: g, spd: 4, docked: false });
     }
-    $("bHelp").innerHTML = "Осада! Пехота: ПКМ за стену — полезет по лестницам<br>" + (e >= 1 ? "Таран сам идёт к воротам — после них войдёт конница<br>" : "Тарана нет — только лестницы<br>") + (e >= 2 ? "Осадные башни сами подъедут к стене — там лезть быстрее<br>" : "") + "Башни стен стреляют по нападающим<br>WASD — камера · колесо — приблизить · Пробел — пауза";
+    $("bHelp").innerHTML = "Осада! Щелчок по врагу — атаковать<br>Пехота: ПКМ за стену — полезет по лестницам<br>" + (e >= 1 ? "Таран сам идёт к воротам — после них войдёт конница<br>" : "Тарана нет — только лестницы<br>") + (e >= 2 ? "Осадные башни сами подъедут к стене — там лезть быстрее<br>" : "") + "Башни стен стреляют по нападающим<br>WASD — камера · колесо — приблизить · Пробел — пауза";
   }
   siegeStep(dt) {
     const as = -this.defSign;
@@ -1016,7 +1036,7 @@ class Battle {
     if (this.canvas.parentNode) this.canvas.parentNode.removeChild(this.canvas);
     $("bLabels").innerHTML = ""; $("bCards").innerHTML = ""; $("bMsg").style.display = "none";
     clearTimeout(this.flashT);
-    $("bHelp").innerHTML = "ЛКМ — выбрать отряд (рамкой — несколько)<br>ПКМ по земле — идти · ПКМ по врагу — атаковать<br>WASD / стрелки — камера · колесо — приблизить<br>Q / E — повернуть · Ctrl+A — все войска<br>Пробел — пауза";
+    $("bHelp").innerHTML = "ЛКМ — выбрать отряд (рамкой — несколько)<br>Щелчок по врагу — атаковать · ПКМ по земле — идти<br>WASD / стрелки — камера · колесо — приблизить<br>Q / E — повернуть · Ctrl+A — все войска<br>Пробел — пауза";
     document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("on", this.prevScreen.includes(s.id)));
   }
 }

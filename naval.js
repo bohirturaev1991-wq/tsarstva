@@ -180,7 +180,7 @@ class Naval {
       <button id="bRetreat" class="danger">Отступить</button>`;
     $("bTop").querySelectorAll("[data-sp]").forEach((b) => (b.onclick = () => { const v = +b.dataset.sp; if (v === 0) this.paused = !this.paused; else { this.speed = v; this.paused = false; } }));
     $("bRetreat").onclick = () => { if (this.phase !== "end") this.finish(1, true); };
-    $("bHelp").innerHTML = "ЛКМ — выбрать корабль (рамкой — несколько)<br>ПКМ по воде — плыть · ПКМ по врагу — таранить<br>Таран в борт — самый сильный удар<br>Сцепившиеся корабли идут на абордаж<br>WASD — камера · колесо — приблизить · Q/E — поворот<br>Пробел — пауза";
+    $("bHelp").innerHTML = "ЛКМ — выбрать корабль (рамкой — несколько)<br>Щелчок по врагу — таранить · ПКМ по воде — плыть<br>Таран в борт — самый сильный удар<br>Сцепившиеся корабли идут на абордаж<br>WASD — камера · колесо — приблизить · Q/E — поворот<br>Пробел — пауза";
     $("bMsg").style.display = "block";
     $("bMsg").innerHTML = `<b>Построение.</b> Расставьте корабли (выделите и щёлкните правой кнопкой).<br><button class="primary" id="bGo" style="margin-top:6px">⚓ В бой!</button>`;
     $("bGo").onclick = () => { this.phase = "fight"; $("bMsg").style.display = "none"; };
@@ -214,7 +214,7 @@ class Naval {
       md: (e) => { this.mouse = { b: e.button, x: e.clientX, y: e.clientY, moved: false, yaw: this.cam.yaw, pitch: this.cam.pitch }; },
       mm: (e) => {
         const m = this.mouse;
-        if (!m) return;
+        if (!m) { this.aim = e.target === cv ? this.aimAt(e) : null; cv.style.cursor = this.aim ? "crosshair" : ""; return; }
         const dx = e.clientX - m.x, dy = e.clientY - m.y;
         if (Math.abs(dx) + Math.abs(dy) > 6) m.moved = true;
         if (!m.moved) return;
@@ -283,20 +283,42 @@ class Naval {
     }
     return best;
   }
+  // Враг под мышкой: по подписи, по самому отряду или рядом с ним
+  aimAt(e) {
+    if (this.phase !== "fight" || !this.ships.some((u) => u.sel && this.active(u))) return null;
+    let best = null, bd = 1e9;
+    for (const u of this.ships) {
+      if (u.side !== 1 || !this.active(u)) continue;
+      const el = this.labels.get(u), p = this.screen(u.x, 1, u.z);
+      if (el && el.style.display !== "none") {
+        const lx = Math.abs(e.clientX - parseFloat(el.style.left)), ly = parseFloat(el.style.top) - e.clientY;
+        if (lx < 42 && ly > -6 && ly < 28 && lx * 0.3 < bd) { bd = lx * 0.3; best = u; }
+      }
+      if (p) { const d = Math.hypot(p.x - e.clientX, p.y - e.clientY); if (d < 34 && d < bd) { bd = d; best = u; } }
+    }
+    if (best) return best;
+    const g = this.waterPoint(e), u = g && this.shipAt(g, 1);
+    return u && this.active(u) ? u : null;
+  }
+  orderAttack(enemy) {
+    for (const u of this.ships) if (u.sel && this.active(u)) u.order = { type: "attack", target: enemy };
+    this.marker(enemy.x, enemy.z, 0xff4444);
+  }
   leftClick(e) {
     const p = this.waterPoint(e);
     if (!p) return;
-    const s = this.shipAt(p, 0);
+    const s = this.shipAt(p, 0), foe = s && this.active(s) ? null : this.aimAt(e);
+    if (foe) { this.orderAttack(foe); return; }
     if (!e.shiftKey) this.ships.forEach((x) => (x.sel = false));
     if (s && this.active(s)) s.sel = e.shiftKey ? !s.sel : true;
   }
   rightClick(e) {
+    const foe = this.aimAt(e);
+    if (foe) { this.orderAttack(foe); return; }
     const p = this.waterPoint(e);
     if (!p) return;
     const sel = this.ships.filter((s) => s.sel && this.active(s));
     if (!sel.length) return;
-    const enemy = this.phase === "fight" ? this.shipAt(p, 1) : null;
-    if (enemy && this.active(enemy)) { for (const s of sel) s.order = { type: "attack", target: enemy }; this.marker(enemy.x, enemy.z, 0xff4444); return; }
     const cx = sel.reduce((t, s) => t + s.x, 0) / sel.length, cz = sel.reduce((t, s) => t + s.z, 0) / sel.length;
     for (const s of sel) {
       let tx = p.x + (sel.length > 1 ? s.x - cx : 0), tz = p.z + (sel.length > 1 ? s.z - cz : 0);
@@ -517,6 +539,8 @@ class Naval {
         el.style.display = "block"; el.style.left = p.x + "px"; el.style.top = p.y + "px";
         const st = s.sinking ? " · тонет" : s.captured ? " · захвачен" : s.routing ? " · бежит" : s.grap ? " · абордаж" : "";
         el.textContent = `⛵ ${Math.max(0, Math.round((100 * s.hull) / s.hull0))}% · ${Math.round(Math.max(0, s.crew))}${st}`;
+        el.classList.toggle("aim", this.aim === s && this.active(s));
+        el.classList.toggle("tgt", this.active(s) && this.ships.some((x) => x.sel && x.order && x.order.type === "attack" && x.order.target === s));
         el.classList.toggle("sel", !!s.sel); el.classList.toggle("rout", s.routing || s.sinking || s.captured);
       } else el.style.display = "none";
       this.updateCard(s);
@@ -597,7 +621,7 @@ class Naval {
     this.scene.traverse((o) => { if (o.material) o.material.dispose(); if (o.geometry) o.geometry.dispose(); });
     if (this.canvas.parentNode) this.canvas.parentNode.removeChild(this.canvas);
     $("bLabels").innerHTML = ""; $("bCards").innerHTML = ""; $("bMsg").style.display = "none";
-    $("bHelp").innerHTML = "ЛКМ — выбрать отряд (рамкой — несколько)<br>ПКМ по земле — идти · ПКМ по врагу — атаковать<br>WASD / стрелки — камера · колесо — приблизить<br>Q / E — повернуть · Ctrl+A — все войска<br>Пробел — пауза";
+    $("bHelp").innerHTML = "ЛКМ — выбрать отряд (рамкой — несколько)<br>Щелчок по врагу — атаковать · ПКМ по земле — идти<br>WASD / стрелки — камера · колесо — приблизить<br>Q / E — повернуть · Ctrl+A — все войска<br>Пробел — пауза";
     document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("on", this.prevScreen.includes(s.id)));
   }
 }

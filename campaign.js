@@ -8,15 +8,18 @@ import { runNaval } from "./naval.js";
 const $ = (id) => document.getElementById(id);
 const FK = Object.fromEntries(FACTIONS.map((f) => [f.key, f]));
 const SAVE = "tsarstva-save-v3";
-const MAX_UNITS = 20, MAX_SHIPS = 14, FLEET_MP = 3;
+const SLOT = "tsarstva-slot-", SLOTS = 5; // ручные сохранения
+const MAX_UNITS = 20, MAX_SHIPS = 14, FLEET_MP = 3, STACK = 4; // STACK — сколько армий одной державы помещается в провинции
 const W = 4200;
 let H = 2000;
 let landPath, cells = [], P = [], NB = [], PS = [], PORT = [], ADJ = [], SEA = [], seaCells = [], seaDel, EDGES = [], hitCtx, fillPattern;
 let S = null;
 let view = { x: 0, y: 0, k: 0.5 };
 let sel = { prov: -1, army: null, fleet: null, sea: -1 };
-let tg = { prov: new Map(), sea: new Map() }; // цели хода: индекс → действие
-let hover = { prov: -1, sea: -1 };
+const noTargets = () => ({ prov: new Map(), sea: new Map(), path: new Map() });
+let tg = noTargets(); // цели хода: индекс → действие; path — морской путь к берегу
+let hover = { prov: -1, sea: -1, hot: "" }; // hot — цель под мышкой: "p12" или "s3"
+const HOSTILE = new Set(["attack", "siege", "relieve", "strike", "battle"]);
 let busy = false, aiRunning = false, showPaths = false;
 
 const rnd = (a, b) => a + Math.random() * (b - a);
@@ -256,6 +259,16 @@ function genFleet(f, n) {
   return out;
 }
 
+// Морская пехота: экипажи кораблей, которые идут на берег
+const marines = (fl) => fl.ships.map((sh) => { const men = Math.max(4, Math.round((shipStats(fl.f, sh).crew * sh.hp) / sh.max)); return { r: -1, c: "inf", n: "Морская пехота", men, max: men, ship: sh }; });
+// Сила ударной группы { f, armies, fleets }; высадка с моря слабее на 10%
+function groupPower(g, attacking) {
+  const land = g.armies.reduce((t, a) => t + unitsPower(g.f, a.units) * (a.p < 0 ? 0.9 : 1), 0) + g.fleets.reduce((t, x) => t + unitsPower(g.f, marines(x)) * 0.9, 0);
+  return land * genMult(bestGen(g.armies), attacking);
+}
+const asGroup = (g) => (g.armies ? { fleets: [], ...g } : { f: g.f, armies: [g], fleets: [] });
+function odds(r) { return r >= 1.5 ? ["верная победа", "#7be07b"] : r >= 1.12 ? ["перевес ваш", "#b5e08a"] : r > 0.89 ? ["силы равны", "#ffe08a"] : r > 0.67 ? ["перевес у врага", "#f0b070"] : ["почти безнадёжно", "#ff9b8a"]; }
+
 // ---------------- состояние ----------------
 const provsOf = (f) => S.prov.map((p, i) => (p.o === f ? i : -1)).filter((i) => i >= 0);
 const armiesOf = (f) => S.armies.filter((a) => a.f === f);
@@ -447,8 +460,42 @@ function newGame(player) {
   if (warsOf(player).length) log(`Вы уже воюете: ${warsOf(player).map((g) => FK[g].name).join(", ")}`, "war");
   if (alliesOf(player).length) log(`Ваши союзники: ${alliesOf(player).map((g) => FK[g].name).join(", ")}`, "good");
 }
-function save() { try { localStorage.setItem(SAVE, JSON.stringify(S)); } catch {} }
+function save() { try { localStorage.setItem(SAVE, JSON.stringify(S)); return true; } catch { return false; } }
 function load() { try { return JSON.parse(localStorage.getItem(SAVE)); } catch { return null; } }
+
+// Ручные сохранения
+function slotGet(i) { try { const d = JSON.parse(localStorage.getItem(SLOT + i)); return d && d.S && d.S.prov ? d : null; } catch { return null; } }
+function slotSet(i) { try { localStorage.setItem(SLOT + i, JSON.stringify({ at: Date.now(), S })); return true; } catch { return false; } }
+const anySlot = () => Array.from({ length: SLOTS }, (_, i) => slotGet(i)).some(Boolean);
+let toastT = 0;
+function toast(t) { const el = $("toast"); el.textContent = t; el.style.display = "block"; clearTimeout(toastT); toastT = setTimeout(() => (el.style.display = "none"), 2200); }
+function playState(d) { S = d; TC = null; tut = null; $("tut").style.display = "none"; clearSel(); save(); startGame(); }
+async function savesModal() {
+  if (busy || aiRunning) return;
+  const inGame = !!S && $("game").classList.contains("on");
+  for (;;) {
+    const rows = Array.from({ length: SLOTS }, (_, i) => {
+      const d = slotGet(i);
+      const when = d ? new Date(d.at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+      const name = d ? `<b>${esc(FK[d.S.player].name)}</b>, ${fmtYear(d.S.year)} · ${d.S.prov.filter((p) => p.o === d.S.player).length} пров.<br><span class=muted>сохранено ${when}</span>` : "<span class=muted>пусто</span>";
+      return `<tr><td>${i + 1}</td><td>${name}</td><td style="text-align:right;white-space:nowrap">${inGame ? `<button data-v="s${i}">💾 Сохранить сюда</button> ` : ""}${d ? `<button data-v="l${i}">📂 Загрузить</button> <button data-v="d${i}" title="Удалить">✕</button>` : ""}</td></tr>`;
+    }).join("");
+    const v = await modal(`<h2>💾 Сохранения</h2><p class=muted>${inGame ? "Игра и сама записывается после каждого действия — можно просто закрыть страницу. Здесь можно сохранить прогресс отдельно, чтобы потом вернуться к этому году. " : ""}Сохранения хранятся в этом браузере.</p><table class=t>${rows}</table>`, [{ t: "Закрыть", v: "" }]);
+    if (!v) return;
+    const i = +v.slice(1), d = slotGet(i);
+    if (v[0] === "s") {
+      if (d && !(await modal(`<h2>Записать поверх?</h2><p>В ячейке ${i + 1} уже есть игра: ${esc(FK[d.S.player].name)}, ${fmtYear(d.S.year)}.</p>`, [{ t: "Отмена", v: false }, { t: "Записать", v: true, cls: "primary" }]))) continue;
+      if (slotSet(i)) toast(`✓ Сохранено в ячейку ${i + 1}`);
+      else await modal("<h2>Не получилось сохранить</h2><p>Браузер не разрешил запись: нет места или включён режим инкогнито.</p>", [{ t: "Понятно" }]);
+    } else if (v[0] === "d") {
+      if (await modal(`<h2>Удалить сохранение?</h2><p>Ячейка ${i + 1}: ${esc(FK[d.S.player].name)}, ${fmtYear(d.S.year)}. Вернуть его будет нельзя.</p>`, [{ t: "Отмена", v: false }, { t: "Удалить", v: true, cls: "danger" }])) { localStorage.removeItem(SLOT + i); if (!inGame) renderMenu(); }
+    } else if (d) {
+      const cur = load();
+      if (cur && JSON.stringify(cur) !== JSON.stringify(d.S) && !(await modal(`<h2>Загрузить?</h2><p>Текущая игра (${esc(FK[cur.player].name)}, ${fmtYear(cur.year)}) будет заменена. Если она нужна, сначала сохраните её в отдельную ячейку.</p>`, [{ t: "Отмена", v: false }, { t: "Загрузить", v: true, cls: "primary" }]))) continue;
+      playState(d.S); toast("✓ Игра загружена"); return;
+    }
+  }
+}
 
 // ---------------- товары и торговые пути ----------------
 const TRADE_MAX = 3600, TOP_GOODS = 4; // предельная «длина» пути; сколько главных товаров идёт по договору
@@ -621,55 +668,111 @@ function checkFall(f) {
   for (const fl of S.fleets.filter((x) => x.f === f)) destroyFleet(fl);
   for (const o of [S.wars, S.ally, S.trade]) for (const k of Object.keys(o)) if (k.split("|").includes(f)) delete o[k];
 }
-// Подойти к чужому городу: со стенами — осада или штурм
-async function engage(a, to, aiChoice) {
+// ИИ подходит к чужому городу: со стенами — осада или штурм
+async function engage(a, to, choice) {
   const st = S.prov[to];
   if (st.siege && st.siege.f === a.f) { startSiege(a, to); return; }
   if (!st.walls) return attack(a, to);
-  let choice = aiChoice;
-  if (a.f === S.player) {
-    const dp = defensePower(to);
-    choice = await modal(`<h2>🏰 ${esc(P[to].name)}: город за стенами</h2>
-      <p>Укрепления: <b>${WALL_NAMES[st.walls]}</b>. Защитники (сила ${Math.round(dp)}) за стенами сражаются как ${wallMult(st.walls, 0).toFixed(1)}× сильнее, ваша армия — ${Math.round(armyPower(a, true))}.</p>
-      <p><b>Осада:</b> армия встаёт у стен, гарнизон голодает. Каждый год осады строится снаряжение (таран, потом башни) — штурм становится легче. Без помощи город сдастся примерно через ${holdYears(st.walls)} г.</p>
-      <p><b>Штурм сейчас:</b> только лестницы, большие потери.</p>`,
-      [{ t: "Отмена", v: "cancel" }, { t: "⚔ Штурм с лестницами", v: "storm", cls: "danger" }, { t: "🏕 Начать осаду", v: "siege", cls: "primary" }]);
-    if (choice === "cancel") return false;
-  }
   if (choice === "siege") { startSiege(a, to); renderAll(); return false; }
   return attack(a, to, { equip: 0 });
 }
+// Игрок: кто идёт на город. lead — { army } или { fleet, path }. Возвращает { choice, armies, fleets } или null
+async function planStrike(to, lead, stormOnly) {
+  const me = S.player, st = S.prov[to], w = st.walls, own = st.siege && st.siege.f === me;
+  const c = [];
+  const add = (o, isFleet, on, where) => { if (!c.some((x) => x.o === o)) c.push({ o, isFleet, on, where }); };
+  if (lead.army) add(lead.army, false, true, P[lead.army.p].name);
+  if (lead.fleet) {
+    const cargo = lead.fleet.cargo && armyById(lead.fleet.cargo);
+    if (cargo && !cargo.moved) add(cargo, false, true, "на борту");
+    if (lead.fleet.mp > lead.path.length) add(lead.fleet, true, true, "с моря");
+  }
+  for (const a of armiesOf(me)) {
+    if (a.moved) continue;
+    if (a.p >= 0) {
+      if (a.siege === to) add(a, false, true, "осаждает город");
+      else if (a.siege == null && NB[a.p].includes(to)) add(a, false, !!lead.army && a.p === lead.army.p, P[a.p].name);
+    } else {
+      const fl = fleetById(a.fleet);
+      if (fl && fl !== lead.fleet && fl.s >= 0 && SEA[fl.s].coast.includes(to) && !enemyFleetsIn(fl.s, me).length) add(a, false, false, "на борту: " + SEA[fl.s].name);
+    }
+  }
+  for (const fl of fleetsOf(me)) {
+    const near = (z) => SEA[z].coast.includes(to) && !enemyFleetsIn(z, me).length;
+    if (fl !== lead.fleet && (fl.s >= 0 ? fl.mp > 0 && near(fl.s) : fl.mp > 1 && PS[fl.p].some(near))) add(fl, true, false, fl.s >= 0 ? SEA[fl.s].name : P[fl.p].name);
+  }
+  if (!c.length) return null;
+  const result = (choice) => ({ choice, armies: c.filter((x) => x.on && !x.isFleet).map((x) => x.o), fleets: c.filter((x) => x.on && x.isFleet).map((x) => x.o) });
+  if (c.length === 1 && !w) return result("storm");
+  const base = own ? Math.min(2, st.siege.t) : 0, dp = defensePower(to);
+  const canSiege = w && !stormOnly && c.some((x) => !x.isFleet && x.o.siege !== to);
+  const btns = [{ t: "Отмена", v: "" }, { t: w ? "⚔ Штурм" : "⚔ В атаку", v: "storm", cls: w ? "danger" : "primary" }];
+  if (canSiege) btns.push({ t: own ? "🏕 Присоединиться к осаде" : "🏕 Начать осаду", v: "siege", cls: "primary" });
+  const p = modal(`<h2>${w ? "🏰" : "⚔"} Удар по городу ${esc(P[to].name)}</h2>
+    <p>Отметьте, кто идёт в бой. Вместе ударят все отмеченные.</p>
+    <table class=t>${c.map((x, i) => `<tr><td><label style="cursor:pointer"><input type="checkbox" data-c="${i}" ${x.on ? "checked" : ""}> ${x.isFleet ? `⛵ Флот: ${x.o.ships.length} кор., морская пехота` : `⚔ Армия: ${x.o.units.length} отр.${x.o.gen ? " · " + esc(x.o.gen.name) : ""}`}</label></td><td class=muted>${esc(x.where)}</td><td>сила ${Math.round(groupPower({ f: me, armies: x.isFleet ? [] : [x.o], fleets: x.isFleet ? [x.o] : [] }, true))}</td></tr>`).join("")}</table>
+    <p id="stSum" style="font-size:15px"></p>
+    ${w ? `<p class=muted><b>Штурм</b> — бой сразу, стены усиливают защитников. Флот помогает: машины на кораблях заменяют таран.</p>` : ""}
+    ${canSiege ? `<p class=muted><b>Осада</b> — армии встают у стен, каждый год строят таран и башни. Без помощи город сдастся примерно через ${holdYears(w)} г. Флот в осаде не участвует.</p>` : ""}`, btns);
+  const upd = () => {
+    $("mbox").querySelectorAll("[data-c]").forEach((el) => (c[+el.dataset.c].on = el.checked));
+    const g = { f: me, ...result("") };
+    const e = Math.min(2, base + (g.fleets.length ? 1 : 0) + (has(bestGen(g.armies), "engineer") ? 1 : 0));
+    const pa = groupPower(g, true), pd = dp * (w ? wallMult(w, e) : 1), [txt, col] = odds(pa / (pd || 1));
+    $("stSum").innerHTML = `Ваша сила: <b>${Math.round(pa)}</b> · защитники${w ? ` (${WALL_NAMES[w]})` : ""}: <b>${Math.round(pd)}</b> — <b style="color:${col}">${pa ? txt : "никто не выбран"}</b>`;
+    $("mbox").querySelector('.btns [data-i="1"]').disabled = !pa;
+    if (canSiege) $("mbox").querySelector('.btns [data-i="2"]').disabled = !g.armies.length;
+  };
+  $("mbox").querySelectorAll("[data-c]").forEach((el) => (el.onchange = upd));
+  upd();
+  const choice = await p;
+  return choice ? result(choice) : null;
+}
+async function strike(plan, to) {
+  const st = S.prov[to], armies = plan.armies.filter((a) => S.armies.includes(a)), fleets = plan.fleets.filter((x) => S.fleets.includes(x));
+  if (!armies.length && !fleets.length) return false;
+  if (plan.choice === "siege") { for (const a of armies) if (a.siege !== to) startSiege(a, to); renderAll(); return false; }
+  return attack({ f: S.player, armies, fleets }, to, { equip: st.siege && st.siege.f === S.player ? Math.min(2, st.siege.t) : 0 });
+}
 // Полевой бой: вылазка из города или помощь осаждённым
-async function fieldBattle(att, def, where) {
+async function fieldBattle(lead, foe, where) {
   busy = true;
-  const playerSide = att.f === S.player ? "a" : def.f === S.player ? "d" : null;
+  const attF = lead.f, defF = foe.f;
+  // вместе бьются все армии, стоящие рядом с ведущей, и все осаждающие
+  const atts = [lead, ...S.armies.filter((x) => x !== lead && attF === S.player && x.f === attF && x.p === lead.p && !x.moved && x.siege == null)];
+  const defs = foe.siege === where ? besiegers(where) : [foe];
+  const ag = { f: attF, armies: atts, fleets: [] }, dg = { f: defF, armies: defs, fleets: [] };
+  const aGen = bestGen(atts), dGen = bestGen(defs), aU = atts.flatMap((x) => x.units), dU = defs.flatMap((x) => x.units);
+  const playerSide = attF === S.player ? "a" : defF === S.player ? "d" : null;
   let res;
   if (playerSide) {
     const list = (us) => us.map((u) => `<tr><td>${icon(u.c)} ${esc(u.n)}</td><td>${u.men}</td></tr>`).join("");
-    const choice = await modal(`<h2>Бой у стен: ${esc(P[where].name)}</h2><p>${att.siege === null && def.siege === where ? "Попытка снять осаду" : "Битва в поле"}</p>
-      <div style="display:flex;gap:16px"><div style="flex:1"><b style="color:${FK[att.f].color}">■</b> <b>${esc(FK[att.f].name)}</b> (сила ${Math.round(armyPower(att, true))})<div style="margin:3px 0">${genHtml(att.gen)}</div><table class=t>${list(att.units)}</table></div>
-      <div style="flex:1"><b style="color:${FK[def.f].color}">■</b> <b>${esc(FK[def.f].name)}</b> (сила ${Math.round(armyPower(def))})<div style="margin:3px 0">${genHtml(def.gen)}</div><table class=t>${list(def.units)}</table></div></div>`,
-      [{ t: "Отмена", v: "cancel" }, { t: "Автобой", v: "auto" }, { t: "⚔ Командовать в 3D", v: "3d", cls: "primary" }]);
+    const choice = await modal(`<h2>Бой у стен: ${esc(P[where].name)}</h2><p>${foe.siege === where ? "Попытка снять осаду" : "Битва в поле"}${atts.length > 1 ? `. Вместе идут все ваши армии, стоящие рядом: ${atts.length}` : ""}</p>
+      <div style="display:flex;gap:16px"><div style="flex:1"><b style="color:${FK[attF].color}">■</b> <b>${esc(FK[attF].name)}</b> (сила ${Math.round(groupPower(ag, true))})<div style="margin:3px 0">${genHtml(aGen)}</div><table class=t>${list(aU)}</table></div>
+      <div style="flex:1"><b style="color:${FK[defF].color}">■</b> <b>${esc(FK[defF].name)}</b> (сила ${Math.round(groupPower(dg))})<div style="margin:3px 0">${genHtml(dGen)}</div><table class=t>${list(dU)}</table></div></div>`,
+      [...(playerSide === "a" ? [{ t: "Отмена", v: "cancel" }] : []), { t: "Автобой", v: "auto" }, { t: "⚔ Командовать в 3D", v: "3d", cls: "primary" }]);
     if (choice === "cancel") { busy = false; return false; }
     if (choice === "3d") {
-      const r = await runBattle({ title: `Бой у стен: ${P[where].name}`, a: packSide(att.f, att.units, att.gen), d: packSide(def.f, def.units, def.gen), player: playerSide });
-      res = { won: r.won, a: r.a, d: r.d, shown: true, ga: att.gen ? r.a[att.units.length] : 1, gd: def.gen ? r.d[def.units.length] : 1 };
+      const r = await runBattle({ title: `Бой у стен: ${P[where].name}`, a: packSide(attF, aU, aGen), d: packSide(defF, dU, dGen), player: playerSide });
+      res = { won: r.won, a: r.a, d: r.d, shown: true, ga: aGen ? r.a[aU.length] : 1, gd: dGen ? r.d[dU.length] : 1 };
     }
   }
-  if (!res) res = autoResolve(armyPower(att, true), att.units, armyPower(def) * 1.05, def.units, "men");
-  att.units.forEach((u, k) => (u.men = res.a[k]));
-  def.units.forEach((u, k) => (u.men = res.d[k]));
+  if (!res) res = autoResolve(groupPower(ag, true), aU, groupPower(dg) * 1.05, dU, "men");
+  aU.forEach((u, k) => (u.men = res.a[k]));
+  dU.forEach((u, k) => (u.men = res.d[k]));
   const ok = (u) => u.men >= Math.max(5, u.max * 0.08);
-  att.units = att.units.filter(ok); def.units = def.units.filter(ok);
-  att.moved = true;
-  const loser = res.won ? def : att, winner = res.won ? att : def;
-  genReport(winner, true, res.won ? res.ga : res.gd, playerSide);
-  genReport(loser, false, res.won ? res.gd : res.ga, playerSide);
-  if (loser.siege === where) liftSiege(where, `Осада ${P[where].name} снята: держава ${FK[winner.f].name} разбила осаждающих`);
-  if (res.won && att.p !== where && att.units.length) {
-    const own = armiesAt(where).find((x) => x.f === att.f && x !== att);
-    if (own && own.units.length + att.units.length <= MAX_UNITS) { own.units.push(...att.units); mergeGen(own, att); att.units = []; }
-    else if (!own) att.p = where;
+  for (const x of [...atts, ...defs]) x.units = x.units.filter(ok);
+  for (const x of atts) x.moved = true;
+  const aLead = atts.find((x) => x.gen === aGen), dLead = defs.find((x) => x.gen === dGen);
+  genReport(res.won ? aLead : dLead, true, res.won ? res.ga : res.gd, playerSide);
+  genReport(res.won ? dLead : aLead, false, res.won ? res.gd : res.ga, playerSide);
+  if (res.won && foe.siege === where) liftSiege(where, `Осада ${P[where].name} снята: держава ${FK[attF].name} разбила осаждающих`);
+  if (res.won) for (const att of atts) {
+    if (att.p === where || !att.units.length) continue;
+    const mine = armiesAt(where).filter((x) => x.f === attF);
+    const own = mine.find((x) => !atts.includes(x));
+    if (own && attF !== S.player && own.units.length + att.units.length <= MAX_UNITS) { own.units.push(...att.units); mergeGen(own, att); att.units = []; }
+    else if (attF === S.player ? mine.length < STACK : !own) att.p = where;
   }
   S.armies = S.armies.filter((x) => x.units.length);
   if (playerSide && !res.shown) await modal(`<h2>${res.won === (playerSide === "a") ? "Победа!" : "Поражение"}</h2>`, [{ t: "Продолжить", cls: "primary" }]);
@@ -728,7 +831,7 @@ function draw() {
   ctx.fillStyle = fillPattern;
   for (let i = P.length; i < cells.length; i++) ctx.fill(cells[i]);
   if (hover.prov >= 0) { ctx.fillStyle = "rgba(255,255,255,0.18)"; ctx.fill(cells[hover.prov]); }
-  for (const [j, act] of tg.prov) { ctx.fillStyle = act === "attack" || act === "land" || act === "siege" || act === "relieve" ? "rgba(220,60,40,0.33)" : "rgba(255,255,255,0.38)"; ctx.fill(cells[j]); }
+  for (const [j, act] of tg.prov) { const foe = HOSTILE.has(act); ctx.fillStyle = !foe ? "rgba(255,255,255,0.38)" : act === "relieve" || atWar(S.player, S.prov[j].o) ? "rgba(220,60,40,0.36)" : "rgba(225,140,50,0.26)"; ctx.fill(cells[j]); }
   if (sel.prov >= 0) { ctx.fillStyle = "rgba(255,255,255,0.25)"; ctx.fill(cells[sel.prov]); }
   // границы
   const inner = new Path2D(), outer = new Path2D(), mine = new Path2D();
@@ -802,10 +905,35 @@ function draw() {
   // флоты и армии
   for (const fl of S.fleets) drawFleet(fl);
   for (const a of S.armies) if (a.p >= 0) drawArmy(a);
+  drawMarks();
   if (tut && TUT[tut.i].ring && !sel.army && myArmy()) {
     const [x, y] = armyPos(myArmy()), big = Math.floor(Date.now() / 350) % 2;
     ctx.beginPath(); ctx.arc(x, y, (big ? 24 : 18) / k, 0, 7); ctx.lineWidth = 7 / k; ctx.strokeStyle = "rgba(40,20,0,0.6)"; ctx.stroke();
     ctx.lineWidth = 4 / k; ctx.strokeStyle = "#ffe14d"; ctx.stroke();
+  }
+}
+// Значки целей: куда именно щёлкнуть, чтобы пойти или напасть
+const provMark = (j) => [P[j].x, P[j].y];
+const seaMark = (z) => [SEA[z].x, SEA[z].y - 26 / view.k];
+const isWarMark = (kind, i, act) => act === "battle" || act === "relieve" || (kind === "p" && atWar(S.player, S.prov[i].o));
+function drawMarks() {
+  if (!tg.prov.size && !tg.sea.size) return;
+  const k = view.k, all = [...[...tg.sea].map(([z, act]) => ["s", z, act]), ...[...tg.prov].map(([j, act]) => ["p", j, act])];
+  const key = ([kind, i]) => kind + i;
+  all.sort((a, b) => (key(a) === hover.hot) - (key(b) === hover.hot) || HOSTILE.has(a[2]) - HOSTILE.has(b[2]));
+  for (const m of all) {
+    const [kind, i, act] = m, [x, y] = kind === "p" ? provMark(i) : seaMark(i), hot = key(m) === hover.hot, foe = HOSTILE.has(act);
+    const from = sel.army && sel.army.p >= 0 ? armyPos(sel.army) : sel.fleet ? fleetPos(sel.fleet) : null;
+    if (hot && from) {
+      ctx.setLineDash([10 / k, 6 / k]); ctx.lineWidth = 4 / k; ctx.strokeStyle = foe ? "#e03a2a" : "#fff";
+      ctx.beginPath(); ctx.moveTo(...from); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]);
+    }
+    const r = (hot ? 16 : foe ? 12 : 10) / k;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 7);
+    ctx.fillStyle = foe ? (isWarMark(kind, i, act) ? "#c4261d" : "#b8701f") : kind === "s" ? "#1f6a94" : "#2f7d3a"; ctx.fill();
+    ctx.lineWidth = (hot ? 3.5 : 2.2) / k; ctx.strokeStyle = "#fff"; ctx.stroke();
+    ctx.font = `bold ${(hot ? 19 : foe ? 15 : 13) / k}px Georgia, "Segoe UI Symbol"`; ctx.fillStyle = "#fff";
+    ctx.fillText(foe ? "⚔\uFE0E" : act === "merge" ? "+" : act === "dock" || act === "unload" ? "⚓\uFE0E" : "➜\uFE0E", x, y + 0.5 / k);
   }
 }
 // Товары у городов и торговые пути
@@ -865,7 +993,7 @@ function drawFleet(fl) {
 }
 function armyPos(a) {
   const here = armiesAt(a.p), idx = here.indexOf(a), p = P[a.p];
-  return [p.x + (14 + idx * 22) / view.k, p.y - 12 / view.k];
+  return [p.x + ((tg.prov.has(a.p) ? 25 : 14) + idx * 22) / view.k, p.y - 12 / view.k]; // рядом со значком цели — чуть правее
 }
 function fleetPos(fl) {
   if (fl.s >= 0) {
@@ -912,60 +1040,93 @@ function locate(bx, by) {
   if (hitCtx.isPointInPath(landPath, bx, by)) { const i = P.find(bx, by); return i < P.length ? { prov: i, sea: -1 } : { prov: -1, sea: -1 }; }
   return { prov: -1, sea: seaDel.find(bx, by) };
 }
-function onHover(e) {
+// Что под мышкой: сначала значок цели, потом армии и флоты, потом сама провинция или море.
+// Щелчок по вражеской армии, стоящей в городе-цели, — тоже удар по этому городу.
+function hitTest(e) {
   const r = cv.getBoundingClientRect();
   const [bx, by] = toBase(e.clientX - r.left, e.clientY - r.top);
+  const dist = ([x, y]) => Math.hypot(bx - x, by - y) * view.k;
+  let best = null, bd = 17;
+  for (const j of tg.prov.keys()) { const d = dist(provMark(j)); if (d < bd) { bd = d; best = { prov: j, sea: -1, target: true }; } }
+  for (const z of tg.sea.keys()) { const d = dist(seaMark(z)); if (d < bd) { bd = d; best = { prov: -1, sea: z, target: true }; } }
+  if (best) return best;
+  for (const a of S.armies) if (a.p >= 0 && dist(armyPos(a)) < 14) return a.f !== S.player && tg.prov.has(a.p) ? { prov: a.p, sea: -1, target: true } : { prov: a.p, sea: -1, army: a };
+  for (const fl of S.fleets) if (dist(fleetPos(fl)) < 15) {
+    if (fl.f !== S.player && fl.s >= 0 && tg.sea.has(fl.s)) return { prov: -1, sea: fl.s, target: true };
+    if (fl.f !== S.player && fl.p >= 0 && tg.prov.has(fl.p)) return { prov: fl.p, sea: -1, target: true };
+    return { prov: fl.p, sea: fl.s, fleet: fl };
+  }
   const h = locate(bx, by);
-  const tip = $("tip");
-  if (h.prov !== hover.prov || h.sea !== hover.sea) { hover = h; requestAnimationFrame(draw); }
+  h.target = (h.prov >= 0 && tg.prov.has(h.prov)) || (h.sea >= 0 && tg.sea.has(h.sea));
+  return h;
+}
+const ACT_TEXT = { move: "перейти сюда", attack: "⚔ напасть", siege: "⚔ осада или штурм", relieve: "⚔ снять осаду", merge: "встать рядом или соединить армии", dock: "⚓ войти в гавань", strike: "⚔ ударить с моря", unload: "⚓ высадить армию" };
+// Сила выбранных войск против города (без помощников)
+function targetOdds(j) {
+  const me = S.player, w = S.prov[j].walls, g = { f: me, armies: [], fleets: [] };
+  if (tg.prov.get(j) === "relieve") { const bs = besiegers(j); return odds(armyPower(sel.army, true) / (groupPower({ f: bs[0].f, armies: bs, fleets: [] }) * 1.05 || 1)); }
+  if (sel.army) g.armies.push(sel.army);
+  if (sel.fleet) {
+    const a = sel.fleet.cargo && armyById(sel.fleet.cargo);
+    if (a && !a.moved) g.armies.push(a);
+    if (sel.fleet.mp > (tg.path.get(j) || []).length) g.fleets.push(sel.fleet);
+  }
+  const e = Math.min(2, (S.prov[j].siege && S.prov[j].siege.f === me ? S.prov[j].siege.t : 0) + (g.fleets.length ? 1 : 0) + (has(bestGen(g.armies), "engineer") ? 1 : 0));
+  return odds(groupPower(g, true) / (defensePower(j) * (w ? wallMult(w, e) : 1) || 1));
+}
+function onHover(e) {
+  const h = hitTest(e), tip = $("tip");
+  const hot = h.target ? (h.prov >= 0 ? "p" + h.prov : "s" + h.sea) : "";
+  cv.style.cursor = h.target || h.army || h.fleet ? "pointer" : "";
+  if (h.prov !== hover.prov || h.sea !== hover.sea || hot !== hover.hot) { hover = { prov: h.prov, sea: h.sea, hot }; requestAnimationFrame(draw); }
   let html = "";
-  if (h.prov >= 0) {
+  if (h.army) html = `<b>Армия: ${esc(FK[h.army.f].name)}</b><br>${h.army.units.length} отрядов · сила ${Math.round(armyPower(h.army))}${h.army.gen ? "<br>" + esc(h.army.gen.name) + " " + stars(h.army.gen) : ""}${h.army.f === S.player ? `<br><i>${h.army.moved ? "уже ходила в этом году" : "щёлкните, чтобы выбрать"}</i>` : ""}`;
+  else if (h.fleet) html = `<b>Флот: ${esc(FK[h.fleet.f].name)}</b><br>${h.fleet.ships.length} кор. · сила ${Math.round(shipsPower(h.fleet.f, h.fleet.ships))}${h.fleet.cargo ? "<br>на борту армия" : ""}`;
+  else if (h.prov >= 0) {
     const o = S.prov[h.prov].o;
     const act = tg.prov.get(h.prov);
     const stp = S.prov[h.prov];
-    html = `<b>${esc(P[h.prov].name)}</b><br><span style="color:${FK[o].color}">■</span> ${esc(FK[o].name)}${o !== S.player ? (atWar(S.player, o) ? ' · <span style="color:#ff9b8a">война</span>' : allied(S.player, o) ? ' · <span style="color:#7be07b">союз</span>' : ` · <span style="color:${relColor(rel(S.player, o))}">${relName(rel(S.player, o))}</span>`) : ""}<br>${"★".repeat(P[h.prov].w)}${stp.walls ? " · 🏰 " + WALL_NAMES[stp.walls] : ""}${PS[h.prov].length ? " · ⚓ гавань" : ""}${goodsAt(h.prov).length ? "<br>" + goodsAt(h.prov).map((g) => gIcon(g) + " " + gName(g)).join(", ") : ""}${stp.siege ? `<br><span style="color:#b03020">Осада: ${esc(FK[stp.siege.f].name)}, год ${stp.siege.t}</span>` : ""}`;
-    if (act) html += `<br><i>${{ move: "идти сюда", attack: "атаковать", siege: "осада или штурм", relieve: "снять осаду", merge: "соединить армии", dock: "войти в гавань", land: "высадить десант", unload: "высадить армию" }[act]}</i>`;
+    html = `<b>${esc(P[h.prov].name)}</b><br><span style="color:${FK[o].color}">■</span> ${esc(FK[o].name)}${o !== S.player ? (atWar(S.player, o) ? ' · <span style="color:#b03020">война</span>' : allied(S.player, o) ? ' · <span style="color:#2f7d3a">союз</span>' : ` · ${relName(rel(S.player, o))}`) : ""}<br>${"★".repeat(P[h.prov].w)}${stp.walls ? " · 🏰 " + WALL_NAMES[stp.walls] : ""}${PS[h.prov].length ? " · ⚓ гавань" : ""}${goodsAt(h.prov).length ? "<br>" + goodsAt(h.prov).map((g) => gIcon(g) + " " + gName(g)).join(", ") : ""}${stp.siege ? `<br><span style="color:#b03020">Осада: ${esc(FK[stp.siege.f].name)}, год ${stp.siege.t}</span>` : ""}`;
+    if (act) html += `<br><b style="color:${HOSTILE.has(act) ? "#b03020" : "#2f7d3a"}">${ACT_TEXT[act]}${HOSTILE.has(act) ? " · " + targetOdds(h.prov)[0] : ""}</b>${HOSTILE.has(act) && !isWarMark("p", h.prov, act) ? "<br>сейчас мир: придётся объявить войну" : ""}`;
   } else if (h.sea >= 0) {
     const fl = S.fleets.filter((x) => x.s === h.sea);
     html = `<b>${esc(SEA[h.sea].name)}</b>${fl.length ? "<br>" + fl.map((x) => `<span style="color:${FK[x.f].color}">■</span> ${esc(FK[x.f].name)}: ${x.ships.length} кор.`).join("<br>") : ""}`;
     const act = tg.sea.get(h.sea);
-    if (act) html += `<br><i>${act === "battle" ? "морской бой!" : "плыть сюда"}</i>`;
+    if (act) html += `<br><b>${act === "battle" ? "⚔ морской бой" : "плыть сюда"}</b>`;
   }
   if (!html) { tip.style.display = "none"; return; }
   tip.innerHTML = html; tip.style.display = "block";
   tip.style.left = e.clientX + 16 + "px"; tip.style.top = e.clientY + 14 + "px";
 }
 
-function clearSel() { sel = { prov: -1, army: null, fleet: null, sea: -1 }; tg = { prov: new Map(), sea: new Map() }; hint(""); }
+function clearSel() { sel = { prov: -1, army: null, fleet: null, sea: -1 }; tg = noTargets(); hover.hot = ""; hint(""); }
 async function onClick(e) {
   if (busy || aiRunning || !S) return;
-  const r = cv.getBoundingClientRect();
-  const [bx, by] = toBase(e.clientX - r.left, e.clientY - r.top);
-  const tokHit = (x, y) => Math.hypot(bx - x, by - y) < 14 / view.k;
-  const h = locate(bx, by);
-  const targetHit = (h.prov >= 0 && tg.prov.has(h.prov)) || (h.sea >= 0 && tg.sea.has(h.sea));
-  if (!targetHit) {
-    for (const fl of S.fleets) { const [x, y] = fleetPos(fl); if (tokHit(x, y)) { selectFleet(fl); return; } }
-    for (const a of S.armies) { if (a.p < 0) continue; const [x, y] = armyPos(a); if (tokHit(x, y)) { selectArmy(a); return; } }
-  }
-  if (sel.army && h.prov >= 0 && tg.prov.has(h.prov)) { await orderMove(sel.army, h.prov); return; }
-  if (sel.fleet) {
-    if (h.sea >= 0 && tg.sea.has(h.sea)) { await orderSail(sel.fleet, h.sea); return; }
-    if (h.prov >= 0 && tg.prov.has(h.prov)) { await orderFleetProv(sel.fleet, h.prov, tg.prov.get(h.prov)); return; }
-  }
+  const h = hitTest(e);
+  if (h.target) return goTarget(h.prov, h.sea);
+  if (h.army) return selectArmy(h.army);
+  if (h.fleet) return selectFleet(h.fleet);
   clearSel();
   if (h.prov >= 0) sel.prov = h.prov; else if (h.sea >= 0) sel.sea = h.sea;
   renderSide(); draw();
+}
+// Выполнить приказ: щелчок по значку, по провинции или по кнопке в панели
+async function goTarget(prov, sea) {
+  if (busy || aiRunning) return;
+  $("tip").style.display = "none";
+  if (sel.army && prov >= 0 && tg.prov.has(prov)) return orderMove(sel.army, prov);
+  if (sel.fleet && sea >= 0 && tg.sea.has(sea)) return orderSail(sel.fleet, sea);
+  if (sel.fleet && prov >= 0 && tg.prov.has(prov)) return orderFleetProv(sel.fleet, prov, tg.prov.get(prov));
 }
 function selectArmy(a) {
   clearSel();
   sel.army = a; sel.prov = a.p;
   if (a.f === S.player && !a.moved) for (const j of NB[a.p]) {
     const o = S.prov[j].o;
-    tg.prov.set(j, o === S.player ? (besiegers(j).some((b) => b.f !== S.player) ? "relieve" : armiesAt(j).some((x) => x.f === S.player) ? "merge" : "move") : S.prov[j].siege && S.prov[j].siege.f === S.player ? "merge" : S.prov[j].walls ? "siege" : "attack");
+    tg.prov.set(j, o === S.player ? (besiegers(j).some((b) => b.f !== S.player) ? "relieve" : armiesAt(j).some((x) => x.f === S.player) ? "merge" : "move") : S.prov[j].walls ? "siege" : "attack");
   }
   renderSide(); draw();
-  hint(a.f === S.player ? (a.moved ? "Эта армия уже ходила в этом году" : "Щёлкните подсвеченную провинцию: белая — перейти, красная — напасть. За море — на флоте") : "");
+  hint(a.f === S.player ? (a.moved ? "Эта армия уже ходила в этом году" : "Щёлкните значок на карте или строку справа: зелёный ➜ — перейти, красный ⚔ — напасть, оранжевый ⚔ — сейчас мир") : "");
 }
 function selectFleet(fl) {
   clearSel();
@@ -974,16 +1135,18 @@ function selectFleet(fl) {
   if (fl.f === S.player) {
     const reach = seaReach(fl);
     for (const [z, path] of reach) if (path.length) tg.sea.set(z, enemyFleetsIn(z, fl.f).length ? "battle" : "sail");
-    if (fl.mp > 0) for (const [z, path] of reach) {
-      if (path.length + 1 > fl.mp && !(fl.s === z)) continue;
-      if (path.length + 1 > fl.mp) continue;
-      for (const j of SEA[z].coast) if (S.prov[j].o === S.player && j !== fl.p) tg.prov.set(j, "dock");
+    const army = fl.cargo && armyById(fl.cargo), ready = army && !army.moved;
+    for (const [z, path] of reach) for (const j of SEA[z].coast) {
+      const o = S.prov[j].o, left = path.length < fl.mp; // left — хватит хода на высадку
+      if (o === S.player) { if (left && j !== fl.p && !tg.prov.has(j)) tg.prov.set(j, "dock"); continue; }
+      // напасть с моря: на врага — с любого моря в пределах хода, на мирного соседа — только с текущего
+      if (tg.prov.has(j) || !(left || (ready && fl.s >= 0)) || !(atWar(S.player, o) || (fl.s >= 0 && !path.length))) continue;
+      tg.prov.set(j, "strike"); tg.path.set(j, path);
     }
-    const army = fl.cargo && armyById(fl.cargo);
-    if (fl.s >= 0 && army && !army.moved) for (const j of SEA[fl.s].coast) tg.prov.set(j, S.prov[j].o === S.player ? "unload" : "land");
+    if (fl.s >= 0 && ready) for (const j of SEA[fl.s].coast) if (S.prov[j].o === S.player) tg.prov.set(j, "unload");
   }
   renderSide(); draw();
-  hint(fl.f === S.player ? (fl.mp > 0 ? `Флот: ${fl.mp} хода по морю. Щёлкните море — плыть, свою гавань — причалить${fl.cargo ? ", берег — высадить десант (из текущего моря)" : ""}` : "Флот в этом году больше не может плыть" + (fl.cargo && fl.s >= 0 ? " — но может высадить десант на соседний берег" : "")) : "");
+  hint(fl.f === S.player ? (fl.mp > 0 ? `Ходов по морю: ${fl.mp}. Синий ➜ — плыть, зелёный ⚓ — причалить, красный ⚔ — взять город с моря или морской бой` : "Флот в этом году больше не может плыть" + (fl.cargo && fl.s >= 0 ? " — но может высадить десант на соседний берег" : "")) : "");
 }
 function hint(t) { const h = $("hint"); h.textContent = t; h.style.display = t ? "block" : "none"; }
 
@@ -992,17 +1155,23 @@ async function orderMove(a, to) {
   const enemyBes = besiegers(to).find((b) => b.f !== S.player);
   if (owner === S.player && enemyBes) { await fieldBattle(a, enemyBes, to); clearSel(); sel.prov = to; renderAll(); save(); return; }
   if (owner === S.player) {
-    const other = armiesAt(to).find((x) => x.f === S.player && x.siege == null);
-    if (other) {
-      if (other.units.length + a.units.length > MAX_UNITS) { await modal(`<h2>Слишком много отрядов</h2><p>В одной армии не больше ${MAX_UNITS} отрядов.</p>`, [{ t: "Понятно" }]); return; }
-      other.units.push(...a.units); mergeGen(other, a); other.moved = true;
+    const here = armiesAt(to).filter((x) => x.f === S.player && x.siege == null);
+    const fit = here.find((x) => x.units.length + a.units.length <= MAX_UNITS), room = here.length < STACK;
+    if (here.length && !fit && !room) { await modal(`<h2>Нет места</h2><p>В провинции помещается не больше ${STACK} армий, а в одной армии — не больше ${MAX_UNITS} отрядов.</p>`, [{ t: "Понятно" }]); return; }
+    let v = here.length ? "side" : "move";
+    if (fit) v = await modal(`<h2>${esc(P[to].name)}: здесь уже стоит ваша армия</h2><p><b>Встать рядом</b> — армии остаются отдельными, у каждой свой полководец. Из одной провинции они могут бить по врагу вместе.</p><p><b>Соединить</b> — станет одна армия из ${fit.units.length + a.units.length} отрядов (предел ${MAX_UNITS}), командовать будет лучший полководец.</p>`,
+      [{ t: "Отмена", v: "" }, ...(room ? [{ t: "Встать рядом", v: "side", cls: "primary" }] : []), { t: "Соединить", v: "merge" }]);
+    if (!v) return;
+    if (v === "merge") {
+      fit.units.push(...a.units); mergeGen(fit, a); fit.moved = true;
       S.armies = S.armies.filter((x) => x !== a);
-      selectArmy(other);
-    } else { a.p = to; a.moved = true; selectArmy(a); }
+      selectArmy(fit);
+    } else { a.p = to; a.siege = null; a.moved = true; selectArmy(a); if (v === "side") hint("Армии стоят рядом. В следующем году выберите одну, нажмите на вражеский город и отметьте обе"); }
     save(); renderTop(); return;
   }
-  if (!(S.prov[to].siege && S.prov[to].siege.f === S.player) && !(await askWar(owner, P[to].name))) return;
-  await engage(a, to);
+  const plan = await planStrike(to, { army: a });
+  if (!plan || !(await askWar(owner, P[to].name))) return;
+  await strike(plan, to);
   clearSel(); sel.prov = to;
   renderAll(); save();
 }
@@ -1034,12 +1203,17 @@ async function orderFleetProv(fl, j, act) {
     const ok = await sail(fl, best);
     busy = false;
     if (ok && S.fleets.includes(fl) && fl.mp > 0) dock(fl, j);
-  } else if (act === "unload" || act === "land") {
-    const army = armyById(fl.cargo);
-    if (act === "land" && !(await askWar(S.prov[j].o, P[j].name))) return;
+  } else if (act === "strike") {
+    const path = tg.path.get(j) || [];
+    const plan = await planStrike(j, { fleet: fl, path });
+    if (!plan || !(await askWar(S.prov[j].o, P[j].name))) return;
     busy = true;
-    await land(fl, army, j);
+    const foes = path.length || !plan.fleets.includes(fl) ? [] : enemyFleetsIn(fl.s, S.player);
+    const ok = path.length ? await sail(fl, path) : !foes.length || (await seaBattle(fl, fl.s, foes, fl.s)); // сначала — вражеские корабли в этом море
     busy = false;
+    if (ok && S.fleets.includes(fl)) await strike(plan, j);
+  } else if (act === "unload") {
+    if (land(fl, armyById(fl.cargo), j) === false) await modal(`<h2>Нет места</h2><p>В провинции уже стоит ${STACK} армии.</p>`, [{ t: "Понятно" }]);
   }
   if (S.fleets.includes(fl)) selectFleet(fl); else clearSel();
   save(); renderAll();
@@ -1065,30 +1239,20 @@ async function sail(fl, path) {
   }
   return true;
 }
-async function land(fl, army, j) {
-  if (!army) return;
-  if (S.prov[j].o === army.f) {
-    const other = armiesAt(j).find((x) => x.f === army.f);
-    if (other && other.units.length + army.units.length <= MAX_UNITS) { other.units.push(...army.units); mergeGen(other, army); S.armies = S.armies.filter((x) => x !== army); }
-    else if (other) return;
-    else { army.p = j; army.moved = true; }
-    army.fleet = null; fl.cargo = null;
-    return;
-  }
-  await engage(army, j);
+// Высадка на свою землю: соединиться с армией, если помещается, иначе встать рядом
+function land(fl, army, j) {
+  if (!army) { fl.cargo = null; return true; }
+  const here = armiesAt(j).filter((x) => x.f === army.f), other = here.find((x) => x.units.length + army.units.length <= MAX_UNITS);
+  if (other) { other.units.push(...army.units); mergeGen(other, army); S.armies = S.armies.filter((x) => x !== army); }
+  else if (here.length >= STACK) return false;
+  else { army.p = j; if (fl.s >= 0) army.moved = true; }
+  army.fleet = null; fl.cargo = null;
+  return true;
 }
 function embark(a, fl) {
   a.p = -1; a.fleet = fl.id; fl.cargo = a.id;
 }
-function unloadDocked(fl) {
-  const army = armyById(fl.cargo);
-  if (!army) { fl.cargo = null; return; }
-  const other = armiesAt(fl.p).find((x) => x.f === army.f);
-  if (other) { if (other.units.length + army.units.length > MAX_UNITS) return false; other.units.push(...army.units); mergeGen(other, army); S.armies = S.armies.filter((x) => x !== army); }
-  else army.p = fl.p;
-  army.fleet = null; fl.cargo = null;
-  return true;
-}
+const unloadDocked = (fl) => land(fl, armyById(fl.cargo), fl.p);
 function destroyFleet(fl, why) {
   if (fl.cargo) { const a = armyById(fl.cargo); if (a) { S.armies = S.armies.filter((x) => x !== a); if (fl.f === S.player) log(`Армия на борту погибла вместе с флотом`, "war"); } }
   S.fleets = S.fleets.filter((x) => x !== fl);
@@ -1096,22 +1260,27 @@ function destroyFleet(fl, why) {
 }
 
 // ---------------- сражения ----------------
-async function attack(a, to, opts = {}) {
+// g — армия или ударная группа { f, armies, fleets }
+async function attack(g, to, opts = {}) {
   busy = true;
-  const attF = a.f, defF = S.prov[to].o;
+  g = asGroup(g);
+  const { armies, fleets } = g;
+  const attF = g.f, defF = S.prov[to].o;
   const defArmies = armiesAt(to).filter((x) => x.f === defF);
-  const dGen = bestGen(defArmies), aGen = a.gen;
-  const walls = S.prov[to].walls || 0, equip = Math.min(2, (opts.equip ?? 0) + (walls && has(aGen, "engineer") ? 1 : 0)), wm = wallMult(walls, equip) * (walls && has(dGen, "engineer") ? 1.15 : 1);
+  const dGen = bestGen(defArmies), aGen = bestGen(armies);
+  const walls = S.prov[to].walls || 0, equip = Math.min(2, (opts.equip ?? 0) + (walls && has(aGen, "engineer") ? 1 : 0) + (walls && fleets.length ? 1 : 0)), wm = wallMult(walls, equip) * (walls && has(dGen, "engineer") ? 1.15 : 1);
   const defUnits = defArmies.flatMap((x) => x.units).concat(garrison(to));
-  const attUnits = a.units;
-  const fromSea = a.p < 0;
+  const crews = fleets.flatMap(marines);
+  const attUnits = armies.flatMap((x) => x.units).concat(crews);
+  const fromSea = fleets.length > 0 || armies.some((x) => x.p < 0), onlySea = armies.every((x) => x.p < 0);
+  const powA = groupPower(g, true), armyN = attUnits.length - crews.length;
   let res;
   const playerSide = attF === S.player ? "a" : defF === S.player ? "d" : null;
   if (playerSide) {
-    const pa = armyPower(a, true) * (fromSea ? 0.9 : 1), pd = unitsPower(defF, defUnits) * genMult(dGen) * 1.15 * wm;
+    const pa = powA, pd = unitsPower(defF, defUnits) * genMult(dGen) * 1.15 * wm;
     const list = (f, us) => us.map((u) => `<tr><td>${icon(u.c)} ${esc(u.n)}${u.garrison ? " <span class=muted>(гарнизон)</span>" : ""}</td><td>${u.men}</td></tr>`).join("");
-    const html = `<h2>${walls ? "🏰 Штурм" : "Битва за"} ${esc(P[to].name)}${fromSea ? " — десант" : ""}</h2>
-      ${walls ? `<p>Стены: <b>${WALL_NAMES[walls]}</b>. Снаряжение: <b>${EQUIP_NAMES[equip]}</b>.</p>` : ""}
+    const html = `<h2>${walls ? "🏰 Штурм" : "Битва за"} ${esc(P[to].name)}${fromSea ? (onlySea ? " — удар с моря" : " — с суши и с моря") : ""}</h2>
+      ${walls ? `<p>Стены: <b>${WALL_NAMES[walls]}</b>. Снаряжение: <b>${EQUIP_NAMES[equip]}</b>${fleets.length ? " (помогают машины на кораблях)" : ""}.</p>` : ""}
       <p>${playerSide === "a" ? "Вы нападаете" : `<b style="color:#ff9b8a">На вас напала держава ${esc(FK[attF].name)}!</b>`}</p>
       <div style="display:flex;gap:16px">
         <div style="flex:1"><b style="color:${FK[attF].color}">■</b> <b>${esc(FK[attF].name)}</b> (сила ${Math.round(pa)})<div style="margin:3px 0">${genHtml(aGen)}</div><table class=t>${list(attF, attUnits)}</table></div>
@@ -1126,38 +1295,41 @@ async function attack(a, to, opts = {}) {
       res = { won: r.won, a: r.a, d: r.d, shown: true, ga: aGen ? r.a[attUnits.length] : undefined, gd: dGen ? r.d[defUnits.length] : undefined };
     }
   }
-  if (!res) res = autoResolve(armyPower(a, true) * (fromSea ? 0.9 : 1), attUnits, unitsPower(defF, defUnits) * genMult(dGen) * 1.15 * wm, defUnits, "men");
+  if (!res) res = autoResolve(powA, attUnits, unitsPower(defF, defUnits) * genMult(dGen) * 1.15 * wm, defUnits, "men");
   attUnits.forEach((u, k) => (u.men = res.a[k]));
   defUnits.forEach((u, k) => (u.men = res.d[k]));
   const ok = (u) => u.men >= Math.max(5, u.max * 0.08);
-  a.units = a.units.filter(ok);
+  for (const a of armies) { a.units = a.units.filter(ok); a.moved = true; }
   for (const d of defArmies) d.units = d.units.filter(ok);
-  a.moved = true;
-  const lostA = attUnits.length - a.units.length;
-  genReport(a, res.won, res.ga, playerSide);
+  // потери экипажей ослабляют корабли
+  for (const u of crews) u.ship.hp = Math.max(1, Math.round(u.ship.hp * (0.4 + (0.6 * u.men) / u.max)));
+  const lostA = armyN - armies.reduce((t, a) => t + a.units.length, 0);
+  genReport(armies.find((x) => x.gen === aGen), res.won, res.ga, playerSide);
   const dArmy = defArmies.find((x) => x.gen === dGen);
   if (dArmy) genReport(dArmy, !res.won, res.gd, playerSide);
   if (res.won) {
-    for (const b of besiegers(to)) if (b !== a) b.siege = null;
-    S.prov[to].o = attF; S.prov[to].lvl = Math.max(0, S.prov[to].lvl - 1); S.prov[to].siege = null; a.siege = null;
+    for (const b of besiegers(to)) b.siege = null;
+    S.prov[to].o = attF; S.prov[to].lvl = Math.max(0, S.prov[to].lvl - 1); S.prov[to].siege = null;
     if (walls) S.prov[to].walls = walls - 1;
     for (const d of defArmies) {
-      const back = NB[to].find((j) => S.prov[j].o === defF && !armiesAt(j).some((x) => x.f === defF && x !== d));
+      const own = NB[to].filter((j) => S.prov[j].o === defF), n = (j) => armiesAt(j).filter((x) => x.f === defF && x !== d).length;
+      const back = own.find((j) => !n(j)) ?? own.find((j) => n(j) < STACK);
       if (back !== undefined && d.units.length) d.p = back; else d.units = [];
     }
     for (const fl of S.fleets.filter((x) => x.p === to && x.f === defF)) { fl.p = -1; fl.s = PS[to][0]; }
-    if (a.units.length) {
-      a.p = to;
+    for (const a of armies) if (a.units.length) {
+      a.p = to; a.siege = null;
       if (a.fleet) { const fl = fleetById(a.fleet); if (fl) fl.cargo = null; a.fleet = null; }
     }
-    log(`${P[to].name} → ${FK[attF].name} (${walls ? "взят штурмом у" : "отнято у"}: ${FK[defF].name})`, playerSide === "a" ? "good" : playerSide === "d" ? "war" : "");
+    log(`${P[to].name} → ${FK[attF].name} (${walls ? "взят штурмом" : "отнято"}${fromSea && onlySea ? " с моря" : ""} у: ${FK[defF].name})`, playerSide === "a" ? "good" : playerSide === "d" ? "war" : "");
     checkFall(defF);
   } else if (playerSide) log(`${P[to].name}: штурм отбит (нападала держава ${FK[attF].name})`, playerSide === "d" ? "good" : "war");
-  if (!a.units.length && a.fleet) { const fl = fleetById(a.fleet); if (fl) fl.cargo = null; }
+  for (const a of armies) if (!a.units.length && a.fleet) { const fl = fleetById(a.fleet); if (fl) fl.cargo = null; }
+  for (const fl of fleets) { fl.mp = 0; if (res.won) dock(fl, to); } // победивший флот входит в гавань
   S.armies = S.armies.filter((x) => x.units.length);
   if (playerSide && !res.shown) {
     const txt = res.won === (playerSide === "a") ? "Победа!" : "Поражение";
-    await modal(`<h2>${txt}</h2><p>${res.won ? `${esc(P[to].name)} теперь принадлежит державе ${esc(FK[attF].name)}.` : `${esc(P[to].name)} выстоял.`}</p><p class=muted>Нападавшие потеряли ${lostA} отрядов.</p>`, [{ t: "Продолжить", cls: "primary" }]);
+    await modal(`<h2>${txt}</h2><p>${res.won ? `${esc(P[to].name)} теперь принадлежит державе ${esc(FK[attF].name)}.` : `${esc(P[to].name)} выстоял.`}</p><p class=muted>${armyN ? `Нападавшие потеряли ${lostA} отрядов. ` : ""}${fleets.length ? "Корабли потеряли часть экипажей — почините их в своей гавани." : ""}</p>`, [{ t: "Продолжить", cls: "primary" }]);
   }
   busy = false;
   renderAll();
@@ -1284,6 +1456,17 @@ async function aiTurn(f) {
         const foes = enemyFleetsIn(z, f);
         if (foes.length && path.length && foes.reduce((t, x) => t + shipsPower(x.f, x.ships), 0) < mine * 0.8) { await sail(fl, path); break; }
       }
+      // взять прибрежный город силами экипажей
+      if (S.fleets.includes(fl) && fl.p >= 0 && fl.mp > 1 && fl.ships.length >= 3 && Math.random() < 0.5) {
+        const pow = groupPower({ f, armies: [], fleets: [fl] }, true);
+        let best = null, bestR = 1.35;
+        for (const [z, path] of seaReach(fl)) if (path.length && path.length < fl.mp && !enemyFleetsIn(z, f).length) for (const j of SEA[z].coast) {
+          if (!atWar(f, S.prov[j].o)) continue;
+          const r = pow / (defensePower(j) * wallMult(S.prov[j].walls, 1) || 1);
+          if (r > bestR) { bestR = r; best = { path, j }; }
+        }
+        if (best && (await sail(fl, best.path)) && S.fleets.includes(fl)) { await attack({ f, armies: [], fleets: [fl] }, best.j, { equip: 0 }); continue; }
+      }
       // патруль у вражеских берегов
       if (S.fleets.includes(fl) && fl.p >= 0 && fl.mp === FLEET_MP && Math.random() < 0.4) {
         const opts = [...seaReach(fl)].filter(([z, path]) => path.length && !enemyFleetsIn(z, f).length && SEA[z].coast.some((j) => atWar(f, S.prov[j].o)));
@@ -1296,7 +1479,7 @@ async function aiTurn(f) {
   for (const pi of my) {
     const bs = besiegers(pi).find((b) => b.f !== f);
     if (!bs) continue;
-    const bp = armyPower(bs);
+    const bp = groupPower({ f: bs.f, armies: besiegers(pi), fleets: [] });
     const inside = armiesAt(pi).find((x) => x.f === f && !x.moved);
     const helper = inside && armyPower(inside, true) > bp * 1.2 ? inside : NB[pi].map((j) => armiesAt(j).find((x) => x.f === f && !x.moved && x.siege == null)).find((x) => x && armyPower(x, true) > bp * 1.3);
     if (helper && S.armies.includes(bs)) await fieldBattle(helper, bs, pi);
@@ -1467,6 +1650,7 @@ function renderTop() {
     <button id="tradeBtn" title="Торговля: договоры, товары, партнёры">🐪 <span class="lbl">Торговля </span>+${b.trade + b.toll}</button>
     <button id="pathBtn" title="Показать на карте товары и торговые пути" ${showPaths ? 'class="primary"' : ""}>🗺 <span class="lbl">Пути</span></button>
     <button id="powBtn" title="Дипломатия">🤝 <span class="lbl">Дипломатия</span></button>
+    <button id="saveBtn" title="Сохранить или загрузить игру">💾 <span class="lbl">Сохранить</span></button>
     <button id="helpBtn" title="Как играть">❓<span class="lbl"> Как играть</span></button>
     <button id="menuBtn">Меню</button>
     <button id="endBtn" class="primary">Конец хода ▶</button>`;
@@ -1474,10 +1658,13 @@ function renderTop() {
   $("powBtn").onclick = showPowers;
   $("tradeBtn").onclick = () => { if (tut) tut.b.trade = 1; tradeModal(); };
   $("helpBtn").onclick = helpModal;
+  $("saveBtn").onclick = savesModal;
   $("pathBtn").onclick = () => { showPaths = !showPaths; renderTop(); draw(); };
   $("menuBtn").onclick = async () => {
-    const v = await modal("<h2>Меню</h2><p>Игра сохраняется автоматически.</p>", [{ t: "Закрыть", v: 0 }, { t: "Новая игра", v: 1, cls: "danger" }]);
-    if (v === 1) { localStorage.removeItem(SAVE); location.reload(); }
+    if (busy || aiRunning) return;
+    const v = await modal("<h2>Меню</h2><p>Игра записывается сама после каждого действия. В главном меню её можно продолжить с этого же места.</p>", [{ t: "Закрыть", v: 0 }, { t: "💾 Сохранения", v: 2 }, { t: "В главное меню", v: 1, cls: "primary" }]);
+    if (v === 2) savesModal();
+    if (v === 1) { save(); location.reload(); }
   };
 }
 function renderLog() { $("log").innerHTML = S.log.slice(0, 40).map((l) => `<div class="${l.cls}">${esc(l.t)}</div>`).join(""); }
@@ -1508,8 +1695,7 @@ function renderSide() {
       <div class="row"><span>${st.walls >= 3 ? "Стены: максимум" : `Стены → ${WALL_NAMES[st.walls + 1]}`}</span><button id="wallBtn" ${st.walls >= 3 || st.wb || st.siege || S.gold[S.player] < wcost ? "disabled" : ""}>${st.walls >= 3 ? "—" : wcost + " 💰"}</button></div>
       <div class="row"><span title="+1 торговый договор для державы и +25 💰 в год">Рынок <span class=muted>(+1 договор, +25 💰)</span></span><button id="mktBtn" ${st.mkt || st.siege || S.gold[S.player] < marketCost ? "disabled" : ""}>${st.mkt ? "построен" : marketCost + " 💰"}</button></div></div>`;
     const ro = rosterOf(S.player);
-    const army = here.find((a) => a.f === S.player);
-    const full = army && army.units.length >= MAX_UNITS;
+    const own = here.filter((a) => a.f === S.player), full = own.length >= STACK && own.every((a) => a.units.length >= MAX_UNITS);
     h += `<div class="sec"><b>Найм войск</b> <span class=muted>(до 2 в год${st.rec ? `, нанято ${st.rec}` : ""})</span><ul class="ulist">`;
     ro.forEach(([n, c, ov], ri) => {
       const s = { ...CLASSES[c], ...(ov || {}) }, cst = priceOf(S.player, ri);
@@ -1545,6 +1731,25 @@ function renderSide() {
   if ($("mktBtn")) $("mktBtn").onclick = () => { S.gold[S.player] -= marketCost; st.mkt = 1; log(`${p.name}: открыт рынок — можно заключить ещё один торговый договор`, "good"); save(); renderAll(); };
   if ($("dipBtn")) $("dipBtn").onclick = () => diploModal(st.o);
 }
+// Кнопки «куда пойти / на кого напасть» для выбранной армии или флота
+function targetList() {
+  if (!tg.prov.size && !tg.sea.size) return "";
+  const rows = [];
+  for (const [j, act] of tg.prov) {
+    const foe = HOSTILE.has(act), war = isWarMark("p", j, act), o = foe ? targetOdds(j) : null;
+    rows.push([foe ? (war ? 0 : 2) : 3, `<button class="tgb ${foe ? (war ? "foe" : "neu") : ""}" data-tg="p${j}"><span>${foe ? "⚔" : act === "dock" || act === "unload" ? "⚓" : act === "merge" ? "➕" : "➜"} ${esc(P[j].name)}</span><small>${foe ? `${act === "relieve" ? "снять осаду" : esc(FK[S.prov[j].o].name) + (war ? "" : ", мир")} · <b style="color:${o[1]}">${o[0]}</b>` : act === "merge" ? "собрать армии" : act === "unload" ? "высадить армию" : act === "dock" ? "причалить" : "перейти"}</small></button>`]);
+  }
+  for (const [z, act] of tg.sea) rows.push([act === "battle" ? 1 : 4, `<button class="tgb ${act === "battle" ? "foe" : ""}" data-tg="s${z}"><span>${act === "battle" ? "⚔" : "➜"} ${esc(SEA[z].name)}</span><small>${act === "battle" ? "морской бой" : "плыть"}</small></button>`]);
+  return `<div class="sec"><b>Куда направить</b> <span class=muted>— щёлкните здесь или на карте</span>${rows.sort((a, b) => a[0] - b[0]).map((r) => r[1]).join("")}</div>`;
+}
+function bindTargets(box) {
+  box.querySelectorAll("[data-tg]").forEach((el) => {
+    const t = el.dataset.tg, i = +t.slice(1);
+    el.onclick = () => (t[0] === "p" ? goTarget(i, -1) : goTarget(-1, i));
+    el.onmouseenter = () => { hover.hot = t; draw(); };
+    el.onmouseleave = () => { hover.hot = ""; draw(); };
+  });
+}
 function bindLinks(box) {
   box.querySelectorAll("[data-army]").forEach((el) => (el.onclick = (e) => { e.preventDefault(); selectArmy(armyById(+el.dataset.army)); }));
   box.querySelectorAll("[data-fleet]").forEach((el) => (el.onclick = (e) => { e.preventDefault(); selectFleet(fleetById(+el.dataset.fleet)); }));
@@ -1552,12 +1757,15 @@ function bindLinks(box) {
 function renderArmy(box, a) {
   box.classList.add("on");
   const f = FK[a.f], mine = a.f === S.player;
+  const mates = mine ? armiesAt(a.p).filter((x) => x !== a && x.f === a.f) : [];
   const dockFl = mine && a.p >= 0 ? S.fleets.find((x) => x.f === a.f && x.p === a.p && !x.cargo) : null;
   let h = `<h3>Армия: ${esc(f.name)}</h3><div class="row"><span>${a.siege != null ? "Осаждает" : "Стоит в"}</span><span>${esc(P[a.p].name)}</span></div>
     <div class="row"><span>Сила</span><span>${Math.round(armyPower(a))}</span></div>
     <div class="sec" style="margin-top:4px"><b>Полководец</b><div style="margin-top:3px">${genHtml(a.gen)}</div>${a.gen ? `<div class=muted>Опыт: ${a.gen.xp} / ${a.gen.stars * 2} до новой звезды · в бою командует отрядом ⭐</div>` : ""}</div>
-    ${mine ? `<div class="muted">${a.moved ? "Уже ходила в этом году." : "Щёлкните подсвеченную соседнюю провинцию."} Отряды пополняются на своей земле.</div>` : ""}
-    ${a.siege != null ? `<div class="sec" style="border-color:#8e2b22"><b>🏕 Осада: ${esc(P[a.siege].name)}</b><div class="muted">Год ${S.prov[a.siege].siege ? S.prov[a.siege].siege.t : 0} из ~${holdYears(S.prov[a.siege].walls)}. Снаряжение: ${EQUIP_NAMES[Math.min(2, S.prov[a.siege].siege ? S.prov[a.siege].siege.t : 0)]}. Уйти — щёлкнуть соседнюю провинцию.</div>${mine && !a.moved ? `<div style="margin-top:6px"><button id="stormBtn" class="danger">⚔ Штурм</button></div>` : ""}</div>` : ""}
+    ${mine ? `<div class="muted">${a.moved ? "Уже ходила в этом году. " : ""}Отряды пополняются на своей земле.</div>` : ""}
+    ${mates.length ? `<div class="sec"><b>Рядом стоят ваши армии</b>${mates.map((x) => `<div class="row"><a href="#" data-army="${x.id}" style="color:#ffe08a">${x.units.length} отр.${x.gen ? " · " + esc(x.gen.name) : ""}${x.moved ? " (уже ходила)" : ""}</a>${x.units.length + a.units.length <= MAX_UNITS && (x.siege ?? null) === (a.siege ?? null) ? `<button data-join="${x.id}">Соединить</button>` : `<span class=muted title="В одной армии не больше ${MAX_UNITS} отрядов">отдельно</span>`}</div>`).join("")}<div class="muted">Бить по городу они могут вместе: отметьте обе в окне атаки.</div></div>` : ""}
+    ${targetList()}
+    ${a.siege != null ? `<div class="sec" style="border-color:#8e2b22"><b>🏕 Осада: ${esc(P[a.siege].name)}</b><div class="muted">Год ${S.prov[a.siege].siege ? S.prov[a.siege].siege.t : 0} из ~${holdYears(S.prov[a.siege].walls)}. Снаряжение: ${EQUIP_NAMES[Math.min(2, S.prov[a.siege].siege ? S.prov[a.siege].siege.t : 0)]}. Уйти — выбрать соседнюю провинцию.</div>${mine && !a.moved ? `<div style="margin-top:6px"><button id="stormBtn" class="danger">⚔ Штурм</button></div>` : ""}</div>` : ""}
     ${mine && a.siege == null && a.p >= 0 && besiegers(a.p).some((b) => b.f !== a.f) && !a.moved ? `<div style="margin:8px 0"><button id="sallyBtn" class="danger">⚔ Вылазка против осаждающих</button></div>` : ""}
     ${dockFl && !a.moved ? `<div style="margin:8px 0"><button id="embBtn" class="primary">⛵ Погрузить на флот (${dockFl.ships.length} кор.)</button></div>` : mine && PS[a.p].length && !a.moved ? `<div class="muted" style="margin-top:6px">Чтобы плыть, нужен ваш флот в этой гавани — постройте корабль на верфи.</div>` : ""}
     <ul class="ulist">`;
@@ -1565,12 +1773,19 @@ function renderArmy(box, a) {
   h += `</ul>`;
   if (mine) h += `<div class="muted" style="margin-top:8px">Содержание: ${Math.round(a.units.reduce((t, u) => t + costOf(a.f, u.r) * 0.08, 0))} 💰 в год</div>`;
   box.innerHTML = h;
+  bindTargets(box); bindLinks(box);
+  box.querySelectorAll("[data-join]").forEach((el) => (el.onclick = () => {
+    const x = armyById(+el.dataset.join);
+    a.units.push(...x.units); mergeGen(a, x); a.moved = a.moved || x.moved;
+    S.armies = S.armies.filter((y) => y !== x);
+    selectArmy(a); save(); renderAll();
+  }));
   box.querySelectorAll("[data-dis]").forEach((el) => (el.onclick = () => {
     a.units.splice(+el.dataset.dis, 1);
     if (!a.units.length) { S.armies = S.armies.filter((x) => x !== a); clearSel(); }
     save(); renderAll();
   }));
-  if ($("stormBtn")) $("stormBtn").onclick = async () => { const pi = a.siege; await attack(a, pi, { equip: Math.min(2, S.prov[pi].siege ? S.prov[pi].siege.t : 0) }); clearSel(); sel.prov = pi; save(); renderAll(); };
+  if ($("stormBtn")) $("stormBtn").onclick = async () => { const pi = a.siege, plan = await planStrike(pi, { army: a }, true); if (!plan) return; await strike(plan, pi); clearSel(); sel.prov = pi; save(); renderAll(); };
   if ($("sallyBtn")) $("sallyBtn").onclick = async () => { const pi = a.p; await fieldBattle(a, besiegers(pi).find((b) => b.f !== a.f), pi); clearSel(); sel.prov = pi; save(); renderAll(); };
   if ($("embBtn")) $("embBtn").onclick = () => { embark(a, dockFl); log(`Армия погружена на флот в ${P[dockFl.p].name}`, "good"); selectFleet(dockFl); save(); renderAll(); };
 }
@@ -1588,11 +1803,13 @@ function renderFleet(box, fl) {
     h += `<li><span title="таран ${st.ram}, абордаж ${st.board}, стрелки ${st.rng}, скорость ${st.spd}">⛵ ${esc(s.n)}</span><span><span class="bar"><i style="width:${(100 * s.hp) / s.max}%"></i></span>${mine ? ` <button data-dis="${k}" title="Распустить">✕</button>` : ""}</span></li>`;
   });
   h += `</ul>`;
+  if (mine && fl.ships.length) h += `<div class="muted" style="margin-top:6px">Морская пехота: ${marines(fl).reduce((t, u) => t + u.men, 0)} чел. Может взять прибрежный город и без армии.</div>`;
+  h += targetList();
   if (army) {
     h += `<div class="sec"><b>На борту армия</b> (${army.units.length} отрядов, сила ${Math.round(unitsPower(army.f, army.units))})`;
     if (mine) {
       if (fl.p >= 0) h += `<div style="margin-top:6px"><button id="unlBtn">Высадить в ${esc(P[fl.p].name)}</button></div>`;
-      else h += `<div class="muted">${army.moved ? "Армия уже действовала в этом году." : "Щёлкните подсвеченный берег — высадка (красный — нападение)."}</div>`;
+      else h += `<div class="muted">${army.moved ? "Армия уже действовала в этом году." : "Выберите берег: ⚓ — высадка у себя, ⚔ — нападение вместе с экипажами."}</div>`;
     }
     h += `</div>`;
   } else if (mine && fl.p >= 0) h += `<div class="muted" style="margin-top:6px">Чтобы перевезти армию, выберите армию в этой провинции и нажмите «Погрузить на флот».</div>`;
@@ -1603,8 +1820,9 @@ function renderFleet(box, fl) {
     if (!fl.ships.length) { destroyFleet(fl); clearSel(); }
     save(); renderAll();
   }));
+  bindTargets(box);
   if ($("unlBtn")) $("unlBtn").onclick = () => {
-    if (unloadDocked(fl) === false) { modal(`<h2>Нет места</h2><p>В провинции уже стоит большая армия.</p>`, [{ t: "OK" }]); return; }
+    if (unloadDocked(fl) === false) { modal(`<h2>Нет места</h2><p>В провинции уже стоит ${STACK} армии.</p>`, [{ t: "OK" }]); return; }
     selectFleet(fl); save(); renderAll();
   };
 }
@@ -1622,8 +1840,9 @@ function renderSea(box, z) {
 function recruit(pi, ri) {
   const cost = priceOf(S.player, ri);
   if (S.gold[S.player] < cost || S.prov[pi].rec >= 2) return;
-  let army = armiesAt(pi).find((a) => a.f === S.player);
-  if (army && army.units.length >= MAX_UNITS) return;
+  const own = armiesAt(pi).filter((a) => a.f === S.player);
+  let army = own.find((a) => a.units.length < MAX_UNITS);
+  if (!army && own.length >= STACK) return;
   S.gold[S.player] -= cost; S.prov[pi].rec++;
   if (!army) army = newArmy(S.player, pi, [], true);
   army.units.push(makeUnit(S.player, ri, 1));
@@ -1749,6 +1968,7 @@ function modal(html, buttons) {
   return new Promise((resolve) => {
     $("mbox").innerHTML = html + `<div class="btns">${buttons.map((b, i) => `<button data-i="${i}" class="${b.cls || ""}">${b.t}</button>`).join("")}</div>`;
     $("modal").classList.add("on");
+    $("mbox").querySelectorAll("[data-v]").forEach((el) => (el.onclick = () => { $("modal").classList.remove("on"); resolve(el.dataset.v); }));
     $("mbox").querySelectorAll(".btns button").forEach((el) => (el.onclick = () => {
       $("modal").classList.remove("on");
       const b = buttons[+el.dataset.i];
@@ -1760,10 +1980,12 @@ function modal(html, buttons) {
 // ---------------- как играть ----------------
 const HELP = [
   ["🗺 Карта", "Зажмите левую кнопку мыши и тяните — карта двигается. Колесо — приблизить. Правая кнопка — снять выбор. Наведите на провинцию, чтобы узнать, чья она."],
-  ["⚔ Движение и атака", "Ваши армии — кружки с <b>золотой каймой</b>, число внутри — сколько отрядов. <b style='color:#7CFC00'>Зелёная точка</b> — армия ещё может ходить в этом году.<br>1. Щёлкните свою армию — соседние провинции подсветятся.<br>2. Щёлкните <b>белую</b> — армия перейдёт, <b style='color:#ff9b8a'>красную</b> — нападёт.<br>Армия ходит раз в год и только в соседнюю провинцию."],
+  ["⚔ Движение и атака", "Ваши армии — кружки с <b>золотой каймой</b>, число внутри — сколько отрядов. <b style='color:#7CFC00'>Зелёная точка</b> — армия ещё может ходить в этом году.<br>1. Щёлкните свою армию — на соседних городах появятся значки.<br>2. Щёлкните значок: <b style='color:#7be07b'>зелёный ➜</b> — перейти, <b style='color:#ff9b8a'>красный ⚔</b> — напасть, <b style='color:#f0b070'>оранжевый ⚔</b> — сейчас мир, сначала придётся объявить войну. То же самое есть списком справа, с оценкой сил.<br>Армия ходит раз в год и только в соседнюю провинцию."],
+  ["🤝 Удар несколькими армиями", "Приведите армии в одну провинцию и выберите «Встать рядом» (до 4 армий) или «Соединить» (до 20 отрядов вместе). Когда нападаете на город, откроется список: отметьте всех, кто идёт в бой. Армии из разных соседних провинций и флот у берега тоже могут ударить вместе."],
   ["🏰 Города за стенами", "<b>Осада</b> — дольше, но потерь меньше: город голодает, а вы строите таран и башни. <b>Штурм</b> — сразу, но с большими потерями."],
-  ["🎖 Бой", "<b>Автобой</b> — итог сразу. <b>3D</b> — командуете сами: сначала расставьте отряды, затем нажмите кнопку начала боя.<br>Левая кнопка — выбрать отряд (рамкой — несколько, Ctrl+A — все). Правая — по земле: идти, по врагу: атаковать.<br>Камера: WASD или стрелки, Q и E — поворот, колесо — ближе. Пробел — пауза."],
-  ["⛵ Море", "Армия и флот должны стоять в одной гавани: выберите армию → «Погрузить на флот». Затем щёлкните подсвеченное море, а оттуда — подсвеченный берег, чтобы высадиться."],
+  ["🎖 Бой", "<b>Автобой</b> — итог сразу. <b>3D</b> — командуете сами: сначала расставьте отряды, затем нажмите кнопку начала боя.<br>Левая кнопка — выбрать отряд (рамкой — несколько, Ctrl+A — все). Затем наведите на врага: он подсветится красным — щёлкните любой кнопкой, и отряд пойдёт в атаку. Правая кнопка по земле — идти.<br>Камера: WASD или стрелки, Q и E — поворот, колесо — ближе. Пробел — пауза."],
+  ["⛵ Море", "<b>Взять город с моря:</b> выберите флот и щёлкните красный значок ⚔ на прибрежном городе. На берег пойдёт морская пехота с кораблей, а машины на кораблях помогут против стен. Большие города легче брать вместе с армией.<br><b>Перевезти армию:</b> армия и флот должны стоять в одной гавани. Выберите армию → «Погрузить на флот», затем плывите и щёлкните нужный берег."],
+  ["💾 Сохранение", "Игра записывается сама после каждого действия. Кнопка «💾» вверху сохраняет прогресс в отдельную ячейку, к которой можно вернуться."],
   ["🏛 Города и деньги", "Щёлкните свою провинцию: справа наём войск, развитие города, стены, рынок и верфь. Войска стоят денег каждый год — следите за доходом вверху."],
   ["🐪 Торговля и 🤝 дипломатия", "Кнопки вверху. Договоры приносят деньги и товары, рынки дают больше договоров. С соседями можно дружить, заключать союзы и мир."],
   ["▶ Конец хода", "Когда всё сделали, нажмите «Конец хода»: ходят остальные державы, наступает новый год, приходит доход."],
@@ -1784,12 +2006,12 @@ const myArmy = () => armiesOf(S.player).find((a) => a.p >= 0 && !a.moved && a.si
 const TUT = [
   { t: "Осмотритесь", x: "Зажмите левую кнопку мыши на карте и потяните. Колесом можно приблизить.", done: (b) => Math.abs(view.x - b.x) + Math.abs(view.y - b.y) > 40 || view.k !== b.k },
   { t: "Выберите армию", x: "Ваша армия — кружок с золотой каймой, сейчас вокруг неё кольцо. Щёлкните по ней.", ring: 1, done: () => sel.army && sel.army.f === S.player },
-  { t: "Сделайте ход армией", x: "Соседние провинции подсветились. Щёлкните <b>белую</b>, чтобы перейти, или <b style='color:#ff9b8a'>красную</b>, чтобы напасть. Если подсветка пропала, снова щёлкните армию. Оставить армию дома тоже можно — нажмите «Дальше».", ring: 1, done: (b) => armiesOf(S.player).filter((a) => a.moved).length > b.moved || armiesOf(S.player).length < b.armies },
+  { t: "Сделайте ход армией", x: "На соседних городах появились значки. Щёлкните <b style='color:#7be07b'>зелёный ➜</b>, чтобы перейти, или <b style='color:#ff9b8a'>красный ⚔</b>, чтобы напасть. Если значки пропали, снова щёлкните армию. Оставить армию дома тоже можно — нажмите «Дальше».", ring: 1, done: (b) => armiesOf(S.player).filter((a) => a.moved).length > b.moved || armiesOf(S.player).length < b.armies },
   { t: "Откройте свой город", x: "Щёлкните любую свою провинцию (золотая граница), но не по кружку армии.", done: () => !sel.army && !sel.fleet && sel.prov >= 0 && S.prov[sel.prov].o === S.player },
   { t: "Наймите отряд или постройте что-нибудь", x: "В панели справа нажмите кнопку с ценой: наём войск, развитие города, стены или рынок.", glow: "side", done: (b) => S.gold[S.player] < b.gold },
   { t: "Загляните в торговлю", x: "Кнопка с верблюдом вверху: ваши договоры, товары и выгодные партнёры.", glow: "tradeBtn", done: (b) => b.trade },
   { t: "Закончите ход", x: "Нажмите «Конец хода». Походят остальные державы, наступит новый год и придёт доход. Если на вас нападут, игра спросит, как вести бой: для начала выбирайте «Автобой».", glow: "endBtn", done: (b) => S.year !== b.year && !aiRunning },
-  { t: "Готово!", x: "Теперь вы знаете основы. Морские походы, осады и бой в 3D описаны в «Как играть» — кнопка «❓» вверху.", glow: "helpBtn", last: 1, done: () => false },
+  { t: "Готово!", x: "Теперь вы знаете основы. Удар несколькими армиями, взятие городов флотом, осады и бой в 3D описаны в «Как играть» — кнопка «❓» вверху.", glow: "helpBtn", last: 1, done: () => false },
 ];
 let tut = null; // { i, b }
 const tutMark = (v) => { try { localStorage.setItem(TUT_KEY, v); } catch {} };
@@ -1823,7 +2045,9 @@ function showScreen(id) { document.querySelectorAll(".screen").forEach((s) => s.
 function renderMenu() {
   const saved = load();
   $("contBox").innerHTML = saved ? `<button class="primary" id="contBtn">Продолжить: ${esc(FK[saved.player].name)}, ${fmtYear(saved.year)}</button>` : "";
+  if (anySlot()) $("contBox").innerHTML += ` <button id="loadBtn">📂 Загрузить сохранение</button>`;
   if (saved) $("contBtn").onclick = () => { S = saved; startGame(); };
+  if ($("loadBtn")) $("loadBtn").onclick = savesModal;
   const counts = {};
   for (const p of PROVS) counts[p[3]] = (counts[p[3]] || 0) + 1;
   let h = "";
@@ -1834,7 +2058,7 @@ function renderMenu() {
   $("flist").innerHTML = h;
   $("flist").querySelectorAll(".fcard").forEach((el) => (el.onclick = async () => {
     if (saved) {
-      const ok = await modal("<h2>Начать заново?</h2><p>Сохранённая игра будет заменена.</p>", [{ t: "Отмена", v: false }, { t: "Начать", v: true, cls: "primary" }]);
+      const ok = await modal("<h2>Начать заново?</h2><p>Текущая игра будет заменена. Сохранения в ячейках 💾 останутся.</p>", [{ t: "Отмена", v: false }, { t: "Начать", v: true, cls: "primary" }]);
       if (!ok) return;
     }
     newGame(el.dataset.f); save(); startGame();
@@ -1855,7 +2079,7 @@ function startGame() {
   if (!tutSeen()) tutStart();
 }
 
-window.__game = { get S() { return S; }, get P() { return P; }, get SEA() { return SEA; }, get NB() { return NB; }, get PS() { return PS; }, attack, endTurn, selectArmy, selectFleet, orderMove, orderSail, seaBattle, diploModal, rel, allied, declareWar, trade, deal, budget, income, tradeModal, helpModal, get tut() { return tut; }, armyPos: (a) => { const [x, y] = armyPos(a); return [x * view.k + view.x, y * view.k + view.y]; }, provPos: (i) => [P[i].x * view.k + view.x, P[i].y * view.k + view.y], routeText, provsOf, tradersOf, newGame, startGame, trading, hasGood };
+window.__game = { get tg() { return tg; }, get sel() { return sel; }, planStrike, strike, marines, groupPower, defensePower, fieldBattle, savesModal, seaReach, fleetPos: (x) => { const [a, b] = fleetPos(x); return [a * view.k + view.x, b * view.k + view.y]; }, genArmy, genFleet, newArmy, clearSel, renderAll, get S() { return S; }, get P() { return P; }, get SEA() { return SEA; }, get NB() { return NB; }, get PS() { return PS; }, attack, endTurn, selectArmy, selectFleet, orderMove, orderSail, seaBattle, diploModal, rel, allied, declareWar, trade, deal, budget, income, tradeModal, helpModal, get tut() { return tut; }, armyPos: (a) => { const [x, y] = armyPos(a); return [x * view.k + view.x, y * view.k + view.y]; }, provPos: (i) => [P[i].x * view.k + view.x, P[i].y * view.k + view.y], routeText, provsOf, tradersOf, newGame, startGame, trading, hasGood };
 
 (async () => {
   try {
