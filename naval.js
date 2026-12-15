@@ -143,7 +143,7 @@ class Naval {
     this.ships = [];
     [this.pSide, this.eSide].forEach((side, si) => {
       const list = side.ships.map((src, idx) => ({ src, idx })).filter((x) => x.src.hp > 0);
-      const perRow = 7;
+      const perRow = list.length > 14 ? 10 : 7; // большой флот — в два ряда
       list.forEach(({ src, idx }, k) => {
         const row = Math.floor(k / perRow), inRow = Math.min(perRow, list.length - row * perRow), col = k % perRow;
         const sh = {

@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 const FK = Object.fromEntries(FACTIONS.map((f) => [f.key, f]));
 const SAVE = "tsarstva-save-v3";
 const SLOT = "tsarstva-slot-", SLOTS = 5; // ручные сохранения
-const MAX_UNITS = 20, MAX_SHIPS = 14, FLEET_MP = 5, ARMY_MP = 3, STACK = 4; // STACK — сколько армий одной державы помещается в провинции
+const MAX_UNITS = 20, MAX_SHIPS = 20, FLEET_MP = 5, ARMY_MP = 3, STACK = 4; // STACK — сколько армий одной державы помещается в провинции
 const W = 4200;
 let H = 2000;
 let landPath, cells = [], P = [], NB = [], PS = [], PORT = [], ADJ = [], SEA = [], seaCells = [], seaDel, EDGES = [], hitCtx, fillPattern;
@@ -1468,7 +1468,7 @@ async function aiTurn(f) {
   // корабли
   const nv = navyOf(f), coastal = my.filter((i) => PS[i].length);
   const shipsN = fleetsOf(f).reduce((t, x) => t + x.ships.length, 0);
-  if (nv.length && coastal.length && shipsN < clamp(coastal.length * 2, 2, 14) && S.gold[f] > 900 && Math.random() < 0.35) {
+  if (nv.length && coastal.length && shipsN < clamp(coastal.length * 2, 2, MAX_SHIPS) && S.gold[f] > 900 && Math.random() < 0.35) {
     const pi = coastal.includes(my[0]) ? my[0] : pick(coastal);
     const ri = Math.floor(Math.random() * nv.length);
     if (S.gold[f] >= shipPrice(f, ri) + 300) {
@@ -1744,9 +1744,9 @@ function renderSide() {
     h += `</ul></div>`;
     const nv = navyOf(S.player);
     if (PS[i].length && nv.length) {
-      const myFl = fl.find((x) => x.f === S.player);
+      const myFls = fl.filter((x) => x.f === S.player), myFl = myFls.find((x) => x.ships.length < MAX_SHIPS) || myFls[0];
       const sfull = myFl && myFl.ships.length >= MAX_SHIPS;
-      h += `<div class="sec"><b>Верфь</b> <span class=muted>(до 2 кораблей в год)</span><ul class="ulist">`;
+      h += `<div class="sec"><b>Верфь</b> <span class=muted>(до 2 кораблей в год${myFl ? `, во флоте ${myFl.ships.length} из ${MAX_SHIPS}` : ""})</span>${sfull ? `<div class="muted">Флот полон. Выведите его в море — и здесь можно строить новый.</div>` : st.srec >= 2 ? `<div class="muted">В этом году верфь уже построила 2 корабля.</div>` : ""}<ul class="ulist">`;
       nv.forEach(([n, c, ov], ri) => {
         const s = { ...SHIPS[c], ...(ov || {}) }, cst = shipPrice(S.player, ri);
         h += `<li><span title="корпус ${s.hull}, экипаж ${s.crew}, таран ${s.ram}, абордаж ${s.board}${s.rng ? ", стрелки " + s.rng : ""}, скорость ${s.spd}">⛵ ${esc(n)}</span><button data-ship="${ri}" ${S.gold[S.player] < cst || st.srec >= 2 || sfull ? "disabled" : ""}>${cst} 💰</button></li>`;
@@ -1902,8 +1902,9 @@ function recruit(pi, ri) {
 function buildShip(pi, ri) {
   const cost = shipPrice(S.player, ri);
   if (S.gold[S.player] < cost || S.prov[pi].srec >= 2) return;
-  let fl = S.fleets.find((x) => x.f === S.player && x.p === pi);
-  if (fl && fl.ships.length >= MAX_SHIPS) return;
+  const docked = S.fleets.filter((x) => x.f === S.player && x.p === pi);
+  let fl = docked.find((x) => x.ships.length < MAX_SHIPS);
+  if (docked.length && !fl) return;
   S.gold[S.player] -= cost; S.prov[pi].srec++;
   if (!fl) { fl = { id: S.nextId++, f: S.player, p: pi, s: -1, ships: [], mp: 0, cargo: null }; S.fleets.push(fl); }
   fl.ships.push(makeShip(S.player, ri));
