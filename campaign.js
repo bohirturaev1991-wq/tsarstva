@@ -12,7 +12,7 @@ const SLOT = "tsarstva-slot-", SLOTS = 5; // ручные сохранения
 const MAX_UNITS = 20, MAX_SHIPS = 20, FLEET_MP = 5, ARMY_MP = 3, STACK = 4; // STACK — сколько армий одной державы помещается в провинции
 const W = 4200;
 let H = 2000;
-let landPath, cells = [], P = [], NB = [], PS = [], PORT = [], ADJ = [], SEA = [], seaCells = [], seaDel, EDGES = [], hitCtx, fillPattern;
+let landPath, cells = [], P = [], NB = [], ROADS = new Map(), roadPath = {}, PS = [], PORT = [], ADJ = [], SEA = [], seaCells = [], seaDel, EDGES = [], hitCtx, fillPattern;
 let S = null;
 let view = { x: 0, y: 0, k: 0.5 };
 let sel = { prov: -1, army: null, fleet: null, sea: -1 };
@@ -83,6 +83,7 @@ async function initGeo() {
   const link = (i, j) => { if (!NB[i].includes(j)) NB[i].push(j); if (!NB[j].includes(i)) NB[j].push(i); };
   for (const p of P) for (const j of del.neighbors(p.i)) if (j < P.length && j > p.i && haversine(p, P[j]) < 950 && seaRun(p, P[j]) <= 45) link(p.i, j);
   for (const [a, b] of STRAITS) { const i = P.findIndex((p) => p.name === a), j = P.findIndex((p) => p.name === b); if (i >= 0 && j >= 0) link(i, j); }
+  buildRoads(landAt);
 
   // моря
   const sp = SEAS.map((s) => proj([s[2], s[1]]));
@@ -121,6 +122,40 @@ async function initGeo() {
   g.fillStyle = "#e2d6b2"; g.fillRect(0, 0, 12, 12);
   g.strokeStyle = "#d3c49c"; g.lineWidth = 1; g.beginPath(); g.moveTo(0, 12); g.lineTo(12, 0); g.stroke();
   fillPattern = hitCtx.createPattern(pc, "repeat");
+}
+
+// ---------------- дороги ----------------
+// Дорога есть между всеми соседними провинциями, куда можно пройти. Слегка изгибается и обходит заливы; через пролив — переправа
+const roadKey = (i, j) => (i < j ? i + "_" + j : j + "_" + i);
+function buildRoads(landAt) {
+  ROADS = new Map(); roadPath = { main: new Path2D(), minor: new Path2D(), ferry: new Path2D() };
+  for (const a of P) for (const j of NB[a.i]) {
+    if (j < a.i) continue;
+    const b = P[j], dx = b.x - a.x, dy = b.y - a.y, n = clamp(Math.round(Math.hypot(dx, dy) / 5), 8, 40);
+    const curve = (o) => Array.from({ length: n + 1 }, (_, s) => { const t = s / n, w = Math.sin(Math.PI * t) * o, q = Math.sin(2 * Math.PI * t) * 0.03; return [a.x + dx * t - dy * (w + q), a.y + dy * t + dx * (w + q)]; });
+    const bend = (((a.i * 7 + j * 13) % 9) - 4) / 60;
+    let best = null, bs = 1e9;
+    for (const o of [bend, 0, 0.12, -0.12, 0.25, -0.25, 0.4, -0.4]) {
+      const pts = curve(o), sea = pts.map(([x, y], s) => s > 0 && s < n && !landAt(x, y)), c = sea.filter(Boolean).length;
+      if (c < bs) { bs = c; best = { pts, sea }; }
+      if (!bs) break;
+    }
+    ROADS.set(roadKey(a.i, j), best.pts);
+    const kind = a.w >= 2 && b.w >= 2 ? "main" : "minor";
+    for (let s = 1; s <= n; s++) { const p = roadPath[best.sea[s] || best.sea[s - 1] ? "ferry" : kind]; p.moveTo(...best.pts[s - 1]); p.lineTo(...best.pts[s]); }
+  }
+}
+function road(i, j) { const r = ROADS.get(roadKey(i, j)); return !r ? [[P[i].x, P[i].y], [P[j].x, P[j].y]] : i < j ? r : r.slice().reverse(); }
+const nearestAt = (pts, [x, y]) => pts.reduce((b, p, i) => (Math.hypot(p[0] - x, p[1] - y) < Math.hypot(pts[b][0] - x, pts[b][1] - y) ? i : b), 0);
+// Путь армии по дорогам: от её места через провинции path до точки end
+function routeLine(a, path, end) {
+  const from = armyPos(a);
+  if (!path.length) return [from, end];
+  const legs = path.map((j, n) => road(n ? path[n - 1] : a.p, j));
+  if (freePos(a)) legs[0] = legs[0].slice(nearestAt(legs[0], from));
+  const last = legs.length - 1;
+  legs[last] = legs[last].slice(0, nearestAt(legs[last], end) + 1);
+  return [from, ...legs.flat(), end];
 }
 
 // ---------------- войска ----------------
@@ -875,9 +910,19 @@ function draw() {
   ctx.lineWidth = 0.8 / k; ctx.strokeStyle = "rgba(90,70,45,0.22)"; ctx.stroke(inner);
   ctx.lineWidth = 1.8 / k; ctx.strokeStyle = "rgba(80,55,35,0.75)"; ctx.stroke(outer);
   ctx.lineWidth = 3 / k; ctx.strokeStyle = "rgba(220,170,40,0.9)"; ctx.stroke(mine);
+  // дороги
+  if (k >= 0.4) {
+    ctx.globalAlpha = clamp((k - 0.3) / 0.4, 0.25, 1); ctx.lineJoin = "round";
+    ctx.lineWidth = 4.2 / k; ctx.strokeStyle = "rgba(255,246,216,0.6)"; ctx.stroke(roadPath.main);
+    ctx.lineWidth = 2.2 / k; ctx.strokeStyle = "rgba(122,82,44,0.85)"; ctx.stroke(roadPath.main);
+    ctx.lineWidth = 3.4 / k; ctx.strokeStyle = "rgba(255,246,216,0.4)"; ctx.stroke(roadPath.minor);
+    ctx.lineWidth = 1.6 / k; ctx.strokeStyle = "rgba(122,82,44,0.8)"; ctx.stroke(roadPath.minor);
+    ctx.globalAlpha = 1;
+  }
   if (sel.prov >= 0) { ctx.lineWidth = 2.5 / k; ctx.strokeStyle = "#fff"; ctx.stroke(cells[sel.prov]); }
   ctx.restore();
   ctx.lineWidth = 1 / k; ctx.strokeStyle = "rgba(95,75,50,0.6)"; ctx.stroke(landPath);
+  if (k >= 0.4) { ctx.lineWidth = 1.6 / k; ctx.strokeStyle = "rgba(255,246,216,0.8)"; ctx.stroke(roadPath.ferry); }
 
   ctx.textAlign = "center"; ctx.textBaseline = "middle";
   // названия морей
@@ -936,6 +981,7 @@ function draw() {
   for (const fl of S.fleets) drawFleet(fl);
   for (const a of S.armies) if (a.p >= 0) drawArmy(a);
   drawMarks();
+  drawSpot();
   if (tut && TUT[tut.i].ring && !sel.army && myArmy()) {
     const [x, y] = armyPos(myArmy()), big = Math.floor(Date.now() / 350) % 2;
     ctx.beginPath(); ctx.arc(x, y, (big ? 24 : 18) / k, 0, 7); ctx.lineWidth = 7 / k; ctx.strokeStyle = "rgba(40,20,0,0.6)"; ctx.stroke();
@@ -956,7 +1002,7 @@ function drawMarks() {
     const from = sel.army && sel.army.p >= 0 ? armyPos(sel.army) : sel.fleet ? fleetPos(sel.fleet) : null;
     if (hot && from) {
       ctx.setLineDash([10 / k, 6 / k]); ctx.lineWidth = 4 / k; ctx.strokeStyle = foe ? "#e03a2a" : "#fff";
-      ctx.beginPath(); ctx.moveTo(...from); if (sel.army) for (const j of tg.path.get(i) || []) ctx.lineTo(...provMark(j)); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); for (const q of sel.army ? routeLine(sel.army, tg.path.get(i) || [i], [x, y]) : [from, [x, y]]) ctx.lineTo(...q); ctx.stroke(); ctx.setLineDash([]);
     }
     const r = (hot ? 16 : foe ? 12 : 10) / k;
     ctx.beginPath(); ctx.arc(x, y, r, 0, 7);
@@ -965,6 +1011,15 @@ function drawMarks() {
     ctx.font = `bold ${(hot ? 19 : foe ? 15 : 13) / k}px Georgia, "Segoe UI Symbol"`; ctx.fillStyle = "#fff";
     ctx.fillText(foe ? "⚔\uFE0E" : act === "merge" ? "+" : act === "dock" || act === "unload" ? "⚓\uFE0E" : "➜\uFE0E", x, y + 0.5 / k);
   }
+}
+// Точка под мышкой, где армия может остановиться, и путь до неё
+function drawSpot() {
+  const h = hover.spot, a = sel.army;
+  if (!h || !a || !canSpot(h.prov)) return;
+  const k = view.k;
+  ctx.setLineDash([10 / k, 6 / k]); ctx.lineWidth = 4 / k; ctx.strokeStyle = "#fff";
+  ctx.beginPath(); for (const q of routeLine(a, h.prov === a.p ? [] : tg.path.get(h.prov), h.at)) ctx.lineTo(...q); ctx.stroke(); ctx.setLineDash([]);
+  ctx.beginPath(); ctx.arc(...h.at, 11 / k, 0, 7); ctx.fillStyle = "rgba(47,125,58,0.75)"; ctx.fill(); ctx.lineWidth = 2.5 / k; ctx.strokeStyle = "#fff"; ctx.stroke();
 }
 // Товары у городов и торговые пути
 function drawTrade() {
@@ -1021,8 +1076,24 @@ function drawFleet(fl) {
   if (fl.f === S.player && fl.mp > 0) { ctx.beginPath(); ctx.arc(-15, -6, 3.5, 0, 7); ctx.fillStyle = "#7CFC00"; ctx.fill(); }
   ctx.restore();
 }
+// Армия может стоять в любой точке своей провинции: a.pos — место, a.posP — в какой провинции оно выбрано
+const freePos = (a) => (a.pos && a.posP === a.p && a.siege == null ? a.pos : null);
+function setPos(a, at) {
+  if (!at) { a.pos = null; return; }
+  let [x, y] = at;
+  const gap = 24 / view.k, busyAt = () => S.armies.some((b) => b !== a && b.p === a.p && freePos(b) && Math.hypot(b.pos[0] - x, b.pos[1] - y) < gap * 0.9);
+  for (let n = 0; n < STACK && busyAt(); n++) { const nx = x + gap; if (!hitCtx.isPointInPath(landPath, nx, y) || P.find(nx, y) !== a.p) break; x = nx; }
+  a.pos = [Math.round(x * 10) / 10, Math.round(y * 10) / 10]; a.posP = a.p;
+}
+function canSpot(j) {
+  const a = sel.army;
+  if (!a || a.f !== S.player || a.moved || a.p < 0 || j < 0) return false;
+  if (j === a.p) return a.siege == null && S.prov[j].o === a.f && !enemyCamp(j, a.f);
+  return ["move", "merge"].includes(tg.prov.get(j));
+}
 function armyPos(a) {
-  const here = armiesAt(a.p), idx = here.indexOf(a), p = P[a.p];
+  if (freePos(a)) return a.pos;
+  const here = armiesAt(a.p).filter((x) => !freePos(x)), idx = here.indexOf(a), p = P[a.p];
   return [p.x + ((tg.prov.has(a.p) ? 25 : 14) + idx * 22) / view.k, p.y - 12 / view.k]; // рядом со значком цели — чуть правее
 }
 function fleetPos(fl) {
@@ -1087,6 +1158,8 @@ function hitTest(e) {
     return { prov: fl.p, sea: fl.s, fleet: fl };
   }
   const h = locate(bx, by);
+  // своя земля в пределах хода: армия может остановиться в любой точке (щелчок по самому городу открывает город)
+  if (canSpot(h.prov) && dist([P[h.prov].x, P[h.prov].y]) > 17) { h.spot = [bx, by]; return h; }
   h.target = (h.prov >= 0 && tg.prov.has(h.prov)) || (h.sea >= 0 && tg.sea.has(h.sea));
   return h;
 }
@@ -1107,8 +1180,9 @@ function targetOdds(j) {
 function onHover(e) {
   const h = hitTest(e), tip = $("tip");
   const hot = h.target ? (h.prov >= 0 ? "p" + h.prov : "s" + h.sea) : "";
-  cv.style.cursor = h.target || h.army || h.fleet ? "pointer" : "";
+  cv.style.cursor = h.target || h.army || h.fleet || h.spot ? "pointer" : "";
   if (h.prov !== hover.prov || h.sea !== hover.sea || hot !== hover.hot) { hover = { prov: h.prov, sea: h.sea, hot }; requestAnimationFrame(draw); }
+  if (h.spot || hover.spot) { hover.spot = h.spot ? { prov: h.prov, at: h.spot } : null; requestAnimationFrame(draw); }
   let html = "";
   if (h.army) html = `<b>Армия: ${esc(FK[h.army.f].name)}</b><br>${h.army.units.length} отрядов · сила ${Math.round(armyPower(h.army))}${h.army.gen ? "<br>" + esc(h.army.gen.name) + " " + stars(h.army.gen) : ""}${h.army.f === S.player ? `<br><i>${h.army.moved ? "в этом году больше не ходит" : `осталось: ${mpWord(mpOf(h.army))}` + " · щёлкните, чтобы выбрать"}</i>` : ""}`;
   else if (h.fleet) html = `<b>Флот: ${esc(FK[h.fleet.f].name)}</b><br>${h.fleet.ships.length} кор. · сила ${Math.round(shipsPower(h.fleet.f, h.fleet.ships))}${h.fleet.cargo ? "<br>на борту армия" : ""}`;
@@ -1117,7 +1191,8 @@ function onHover(e) {
     const act = tg.prov.get(h.prov);
     const stp = S.prov[h.prov];
     html = `<b>${esc(P[h.prov].name)}</b><br><span style="color:${FK[o].color}">■</span> ${esc(FK[o].name)}${o !== S.player ? (atWar(S.player, o) ? ' · <span style="color:#b03020">война</span>' : allied(S.player, o) ? ' · <span style="color:#2f7d3a">союз</span>' : ` · ${relName(rel(S.player, o))}`) : ""}<br>${"★".repeat(P[h.prov].w)}${stp.walls ? " · 🏰 " + WALL_NAMES[stp.walls] : ""}${PS[h.prov].length ? " · ⚓ гавань" : ""}${goodsAt(h.prov).length ? "<br>" + goodsAt(h.prov).map((g) => gIcon(g) + " " + gName(g)).join(", ") : ""}${stp.siege ? `<br><span style="color:#b03020">Осада: ${esc(FK[stp.siege.f].name)}, год ${stp.siege.t}</span>` : ""}`;
-    if (act) html += `<br><b style="color:${HOSTILE.has(act) ? "#b03020" : "#2f7d3a"}">${ACT_TEXT[act]}${HOSTILE.has(act) ? " · " + targetOdds(h.prov)[0] : ""}</b>${HOSTILE.has(act) && !isWarMark("p", h.prov, act) ? "<br>сейчас мир: придётся объявить войну" : ""}`;
+    if (h.spot) { const n = h.prov === sel.army.p ? 0 : tg.path.get(h.prov).length; html += `<br><b style="color:#2f7d3a">➜ остановиться здесь · ${n ? mpWord(n) : "ход не тратится"}</b>`; }
+    else if (act) html += `<br><b style="color:${HOSTILE.has(act) ? "#b03020" : "#2f7d3a"}">${ACT_TEXT[act]}${HOSTILE.has(act) ? " · " + targetOdds(h.prov)[0] : ""}</b>${HOSTILE.has(act) && !isWarMark("p", h.prov, act) ? "<br>сейчас мир: придётся объявить войну" : ""}`;
   } else if (h.sea >= 0) {
     const fl = S.fleets.filter((x) => x.s === h.sea);
     html = `<b>${esc(SEA[h.sea].name)}</b>${fl.length ? "<br>" + fl.map((x) => `<span style="color:${FK[x.f].color}">■</span> ${esc(FK[x.f].name)}: ${x.ships.length} кор.`).join("<br>") : ""}`;
@@ -1129,13 +1204,14 @@ function onHover(e) {
   tip.style.left = e.clientX + 16 + "px"; tip.style.top = e.clientY + 14 + "px";
 }
 
-function clearSel() { sel = { prov: -1, army: null, fleet: null, sea: -1 }; tg = noTargets(); hover.hot = ""; hint(""); }
+function clearSel() { sel = { prov: -1, army: null, fleet: null, sea: -1 }; tg = noTargets(); hover.hot = ""; hover.spot = null; hint(""); }
 async function onClick(e) {
   if (busy || aiRunning || !S) return;
   const h = hitTest(e);
   if (h.target) return goTarget(h.prov, h.sea);
   if (h.army) return selectArmy(h.army);
   if (h.fleet) return selectFleet(h.fleet);
+  if (h.spot) return moveTo(sel.army, h.prov, h.spot);
   clearSel();
   if (h.prov >= 0) sel.prov = h.prov; else if (h.sea >= 0) sel.sea = h.sea;
   renderSide(); draw();
@@ -1163,7 +1239,7 @@ function selectArmy(a) {
     }
   }
   renderSide(); draw();
-  hint(a.f === S.player ? (a.moved ? "В этом году эта армия больше не может ходить" : `Осталось: ${mpWord(mpOf(a))}. Щёлкните значок на карте или строку справа: зелёный ➜ — перейти, красный ⚔ — напасть, оранжевый ⚔ — сейчас мир`) : "");
+  hint(a.f === S.player ? (a.moved ? "В этом году эта армия больше не может ходить" : `Осталось: ${mpWord(mpOf(a))}. Щёлкните любое место на светлой земле — армия встанет там. Зелёный ➜ — встать у города, красный ⚔ — напасть, оранжевый ⚔ — сейчас мир`) : "");
 }
 function selectFleet(fl) {
   clearSel();
@@ -1187,6 +1263,16 @@ function selectFleet(fl) {
 }
 function hint(t) { const h = $("hint"); h.textContent = t; h.style.display = t ? "block" : "none"; }
 
+// Встать в выбранной точке своей земли
+async function moveTo(a, to, at) {
+  const path = to === a.p ? [] : marchMap(a).get(to);
+  if (!path) return;
+  if (to !== a.p && armiesAt(to).filter((x) => x.f === a.f).length >= STACK) { await modal(`<h2>Нет места</h2><p>В провинции помещается не больше ${STACK} армий.</p>`, [{ t: "Понятно" }]); return; }
+  $("tip").style.display = "none";
+  if (path.length) { spend(a, path.length); a.p = to; a.siege = null; }
+  setPos(a, at);
+  selectArmy(a); save(); renderTop();
+}
 async function orderMove(a, to) {
   const owner = S.prov[to].o;
   const enemyBes = besiegers(to).find((b) => b.f !== S.player);
@@ -1205,7 +1291,7 @@ async function orderMove(a, to) {
       spend(a, path.length); fit.units.push(...a.units); mergeGen(fit, a); joinMp(fit, a);
       S.armies = S.armies.filter((x) => x !== a);
       selectArmy(fit);
-    } else { a.p = to; a.siege = null; spend(a, path.length); selectArmy(a); if (v === "side") hint(`Армии стоят рядом. Выберите вражеский город и отметьте обе${a.moved ? " — в следующем году, когда восстановятся ходы" : ""}`); }
+    } else { a.p = to; a.siege = null; a.pos = null; spend(a, path.length); selectArmy(a); if (v === "side") hint(`Армии стоят рядом. Выберите вражеский город и отметьте обе${a.moved ? " — в следующем году, когда восстановятся ходы" : ""}`); }
     save(); renderTop(); return;
   }
   const plan = await planStrike(to, { army: a });
@@ -1289,7 +1375,7 @@ function land(fl, army, j) {
   return true;
 }
 function embark(a, fl) {
-  a.p = -1; a.fleet = fl.id; fl.cargo = a.id;
+  a.p = -1; a.pos = null; a.fleet = fl.id; fl.cargo = a.id;
 }
 const unloadDocked = (fl) => land(fl, armyById(fl.cargo), fl.p);
 function destroyFleet(fl, why) {
@@ -1809,6 +1895,7 @@ function renderArmy(box, a) {
     ${mine ? `<div class="muted">${a.moved ? "В этом году больше не ходит. " : ""}Отряды пополняются на своей земле.</div>` : ""}
     ${mates.length ? `<div class="sec"><b>Рядом стоят ваши армии</b>${mates.map((x) => `<div class="row"><a href="#" data-army="${x.id}" style="color:#ffe08a">${x.units.length} отр.${x.gen ? " · " + esc(x.gen.name) : ""}${x.moved ? " (ходов нет)" : ""}</a>${x.units.length + a.units.length <= MAX_UNITS && (x.siege ?? null) === (a.siege ?? null) ? `<button data-join="${x.id}">Соединить</button>` : `<span class=muted title="В одной армии не больше ${MAX_UNITS} отрядов">отдельно</span>`}</div>`).join("")}<div class="muted">Бить по городу они могут вместе: отметьте обе в окне атаки.</div></div>` : ""}
     ${callers.length ? `<div class="sec"><b>Собрать армии здесь</b>${callers.map(([x, n]) => `<div class="row"><span>${esc(P[x.p].name)}: ${x.units.length} отр.</span><button data-call="${x.id}">Подвести (${mpWord(n)})</button></div>`).join("")}</div>` : ""}
+    ${mine && freePos(a) && !a.moved ? `<div style="margin:8px 0"><button id="homeBtn">🏛 Встать у города ${esc(P[a.p].name)}</button></div>` : ""}
     ${targetList()}
     ${a.siege != null ? `<div class="sec" style="border-color:#8e2b22"><b>🏕 Осада: ${esc(P[a.siege].name)}</b><div class="muted">Год ${S.prov[a.siege].siege ? S.prov[a.siege].siege.t : 0} из ~${holdYears(S.prov[a.siege].walls)}. Снаряжение: ${EQUIP_NAMES[Math.min(2, S.prov[a.siege].siege ? S.prov[a.siege].siege.t : 0)]}. Уйти — выбрать соседнюю провинцию.</div>${mine && !a.moved ? `<div style="margin-top:6px"><button id="stormBtn" class="danger">⚔ Штурм</button></div>` : ""}</div>` : ""}
     ${mine && a.siege == null && a.p >= 0 && besiegers(a.p).some((b) => b.f !== a.f) && !a.moved ? `<div style="margin:8px 0"><button id="sallyBtn" class="danger">⚔ Вылазка против осаждающих</button></div>` : ""}
@@ -1822,7 +1909,7 @@ function renderArmy(box, a) {
   box.querySelectorAll("[data-call]").forEach((el) => (el.onclick = () => {
     const x = armyById(+el.dataset.call), path = marchMap(x).get(a.p);
     if (busy || aiRunning || !path) return;
-    spend(x, path.length); x.p = a.p;
+    spend(x, path.length); x.p = a.p; setPos(x, freePos(a));
     selectArmy(a); save(); renderAll();
   }));
   box.querySelectorAll("[data-join]").forEach((el) => (el.onclick = () => {
@@ -1836,6 +1923,7 @@ function renderArmy(box, a) {
     if (!a.units.length) { S.armies = S.armies.filter((x) => x !== a); clearSel(); }
     save(); renderAll();
   }));
+  if ($("homeBtn")) $("homeBtn").onclick = () => { a.pos = null; selectArmy(a); save(); };
   if ($("stormBtn")) $("stormBtn").onclick = async () => { const pi = a.siege, plan = await planStrike(pi, { army: a }, true); if (!plan) return; await strike(plan, pi); clearSel(); sel.prov = pi; save(); renderAll(); };
   if ($("sallyBtn")) $("sallyBtn").onclick = async () => { const pi = a.p; await fieldBattle(a, besiegers(pi).find((b) => b.f !== a.f), pi); clearSel(); sel.prov = pi; save(); renderAll(); };
   if ($("embBtn")) $("embBtn").onclick = () => { embark(a, dockFl); log(`Армия погружена на флот в ${P[dockFl.p].name}`, "good"); selectFleet(dockFl); save(); renderAll(); };
@@ -2014,7 +2102,7 @@ async function tradeModal() {
   $("mbox").querySelectorAll("[data-dip]").forEach((el) => (el.onclick = () => { $("modal").classList.remove("on"); diploModal(el.dataset.dip); }));
   await p;
 }
-function renderAll() { renderTop(); renderSide(); renderLog(); draw(); }
+function renderAll() { for (const a of S.armies) if (a.pos && a.posP !== a.p) a.pos = null; renderTop(); renderSide(); renderLog(); draw(); }
 
 function modal(html, buttons) {
   return new Promise((resolve) => {
@@ -2032,7 +2120,7 @@ function modal(html, buttons) {
 // ---------------- как играть ----------------
 const HELP = [
   ["🗺 Карта", "Зажмите левую кнопку мыши и тяните — карта двигается. Колесо — приблизить. Правая кнопка — снять выбор. Наведите на провинцию, чтобы узнать, чья она."],
-  ["⚔ Движение и атака", "Ваши армии — кружки с <b>золотой каймой</b>, число внутри — сколько отрядов. <b style='color:#7CFC00'>Зелёная точка</b> — армия ещё может ходить в этом году.<br>1. Щёлкните свою армию — на соседних городах появятся значки.<br>2. Щёлкните значок: <b style='color:#7be07b'>зелёный ➜</b> — перейти, <b style='color:#ff9b8a'>красный ⚔</b> — напасть, <b style='color:#f0b070'>оранжевый ⚔</b> — сейчас мир, сначала придётся объявить войну. То же самое есть списком справа, с оценкой сил.<br>У армии <b>3 хода в год</b>: каждый переход по своей земле — 1 ход. Можно пройти часть, остановиться и пойти дальше. Нападение стоит 1 ход и завершает год армии. Сколько осталось, видно справа."],
+  ["⚔ Движение и атака", "Ваши армии — кружки с <b>золотой каймой</b>, число внутри — сколько отрядов. <b style='color:#7CFC00'>Зелёная точка</b> — армия ещё может ходить в этом году.<br>1. Щёлкните свою армию — земли, куда она дойдёт в этом году, посветлеют, на городах появятся значки.<br>2. Щёлкните <b>любое место</b> на светлой земле — армия пойдёт по дорогам и встанет там. Внутри одной провинции ход не тратится.<br>3. Или щёлкните значок: <b style='color:#7be07b'>зелёный ➜</b> — встать у города, <b style='color:#ff9b8a'>красный ⚔</b> — напасть, <b style='color:#f0b070'>оранжевый ⚔</b> — сейчас мир, сначала придётся объявить войну. То же самое есть списком справа, с оценкой сил.<br>У армии <b>3 хода в год</b>: каждый переход по своей земле — 1 ход. Можно пройти часть, остановиться и пойти дальше. Нападение стоит 1 ход и завершает год армии. Сколько осталось, видно справа."],
   ["🤝 Удар несколькими армиями", "Собирать армии заранее не обязательно: выберите одну и щёлкните красный ⚔ на городе. Откроется список всех армий и флотов, которые успеют подойти в этом году, — отметьте нужные, и они ударят вместе.<br>Собрать армии в одном месте тоже можно: выберите армию и нажмите справа «Подвести». Рядом помещаются до 4 армий, кнопка «Соединить» делает из двух одну (до 20 отрядов)."],
   ["🏰 Города за стенами", "<b>Осада</b> — дольше, но потерь меньше: город голодает, а вы строите таран и башни. <b>Штурм</b> — сразу, но с большими потерями."],
   ["🎖 Бой", "<b>Автобой</b> — итог сразу. <b>3D</b> — командуете сами: сначала расставьте отряды, затем нажмите кнопку начала боя.<br>Левая кнопка — выбрать отряд (рамкой — несколько, Ctrl+A — все). Затем наведите на врага: он подсветится красным — щёлкните любой кнопкой, и отряд пойдёт в атаку. Правая кнопка по земле — идти.<br>Камера: WASD или стрелки, Q и E — поворот, колесо — ближе. Пробел — пауза."],
@@ -2058,8 +2146,8 @@ const myArmy = () => armiesOf(S.player).find((a) => a.p >= 0 && !a.moved && a.si
 const TUT = [
   { t: "Осмотритесь", x: "Зажмите левую кнопку мыши на карте и потяните. Колесом можно приблизить.", done: (b) => Math.abs(view.x - b.x) + Math.abs(view.y - b.y) > 40 || view.k !== b.k },
   { t: "Выберите армию", x: "Ваша армия — кружок с золотой каймой, сейчас вокруг неё кольцо. Щёлкните по ней.", ring: 1, done: () => sel.army && sel.army.f === S.player },
-  { t: "Сделайте ход армией", x: "На городах, куда армия дойдёт в этом году, появились значки. Щёлкните <b style='color:#7be07b'>зелёный ➜</b>, чтобы перейти, или <b style='color:#ff9b8a'>красный ⚔</b>, чтобы напасть. Если значки пропали, снова щёлкните армию. Оставить армию дома тоже можно — нажмите «Дальше».", ring: 1, done: (b) => armiesOf(S.player).reduce((t, a) => t + mpOf(a), 0) < b.mp || armiesOf(S.player).length < b.armies },
-  { t: "Откройте свой город", x: "Щёлкните любую свою провинцию (золотая граница), но не по кружку армии.", done: () => !sel.army && !sel.fleet && sel.prov >= 0 && S.prov[sel.prov].o === S.player },
+  { t: "Сделайте ход армией", x: "Земли, куда армия дойдёт в этом году, посветлели. Щёлкните любое место в соседней своей провинции — армия встанет там. Или щёлкните значок у города: <b style='color:#7be07b'>зелёный ➜</b> — перейти, <b style='color:#ff9b8a'>красный ⚔</b> — напасть. Если значки пропали, снова щёлкните армию. Оставить армию дома тоже можно — нажмите «Дальше».", ring: 1, done: (b) => armiesOf(S.player).reduce((t, a) => t + mpOf(a), 0) < b.mp || armiesOf(S.player).length < b.armies },
+  { t: "Откройте свой город", x: "Нажмите правую кнопку мыши, чтобы снять выбор с армии, и щёлкните точку своего города.", done: () => !sel.army && !sel.fleet && sel.prov >= 0 && S.prov[sel.prov].o === S.player },
   { t: "Наймите отряд или постройте что-нибудь", x: "В панели справа нажмите кнопку с ценой: наём войск, развитие города, стены или рынок.", glow: "side", done: (b) => S.gold[S.player] < b.gold },
   { t: "Загляните в торговлю", x: "Кнопка с верблюдом вверху: ваши договоры, товары и выгодные партнёры.", glow: "tradeBtn", done: (b) => b.trade },
   { t: "Закончите ход", x: "Нажмите «Конец хода». Походят остальные державы, наступит новый год и придёт доход. Если на вас нападут, игра спросит, как вести бой: для начала выбирайте «Автобой».", glow: "endBtn", done: (b) => S.year !== b.year && !aiRunning },
@@ -2118,9 +2206,26 @@ function renderMenu() {
   $("menuHelp").onclick = helpModal;
   showScreen("menu");
 }
+// Сохранение со старой картой: новые провинции и племена добавляются, всё остальное остаётся как было
+function upgradeSave() {
+  if (S.prov.length >= P.length) return;
+  const n0 = S.prov.length, old = new Set(S.prov.map((p) => p.o)), fresh = new Set();
+  for (const p of P.slice(n0)) { S.prov.push({ o: p.owner0, lvl: 0, rec: 0, dev: 0, srec: 0, walls: WALLS[p.name] ?? 0, siege: null }); if (!old.has(p.owner0)) fresh.add(p.owner0); }
+  for (const f of fresh) {
+    const my = provsOf(f);
+    S.gold[f] = 1000 + my.reduce((t, i) => t + P[i].w, 0) * 80;
+    S.armies.push({ id: S.nextId++, f, p: my[0], units: genArmy(f, clamp(5 + Math.floor((S.year + 250) / 5), 5, 14)), moved: false, fleet: null, gen: newGeneral(f, 2) });
+    for (const [name, n] of FLEET_START[f] || []) { const pi = P.findIndex((p) => p.name === name); if (pi >= 0 && PS[pi].length) S.fleets.push({ id: S.nextId++, f, p: pi, s: -1, ships: genFleet(f, n), mp: FLEET_MP, cargo: null }); }
+    for (const [a, b, v] of HIST_REL) if ((a === f || b === f) && alive(a) && alive(b)) S.rel[warKey(a, b)] ??= v;
+  }
+  TC = null;
+  log(`Открыты новые земли: ${P.length - n0} провинций, ${fresh.size} племён Средней и Восточной Европы`, "good");
+  save();
+}
 function startGame() {
   if (!S.rel) initDiplomacy();
   S.dipT ||= {};
+  upgradeSave();
   for (const a of S.armies) if (a.gen === undefined) a.gen = newGeneral(a.f);
   showScreen("game");
   const cap = provsOf(S.player)[0] ?? 0;
@@ -2131,7 +2236,7 @@ function startGame() {
   if (!tutSeen()) tutStart();
 }
 
-window.__game = { mpOf, marchMap, approach, get tg() { return tg; }, get sel() { return sel; }, planStrike, strike, marines, groupPower, defensePower, fieldBattle, savesModal, seaReach, fleetPos: (x) => { const [a, b] = fleetPos(x); return [a * view.k + view.x, b * view.k + view.y]; }, genArmy, genFleet, newArmy, clearSel, renderAll, get S() { return S; }, get P() { return P; }, get SEA() { return SEA; }, get NB() { return NB; }, get PS() { return PS; }, attack, endTurn, selectArmy, selectFleet, orderMove, orderSail, seaBattle, diploModal, rel, allied, declareWar, trade, deal, budget, income, tradeModal, helpModal, get tut() { return tut; }, armyPos: (a) => { const [x, y] = armyPos(a); return [x * view.k + view.x, y * view.k + view.y]; }, provPos: (i) => [P[i].x * view.k + view.x, P[i].y * view.k + view.y], routeText, provsOf, tradersOf, newGame, startGame, trading, hasGood };
+window.__game = { moveTo, canSpot, freePos, upgradeSave, ROADS: () => ROADS, hitTest, mpOf, marchMap, approach, get tg() { return tg; }, get sel() { return sel; }, planStrike, strike, marines, groupPower, defensePower, fieldBattle, savesModal, seaReach, fleetPos: (x) => { const [a, b] = fleetPos(x); return [a * view.k + view.x, b * view.k + view.y]; }, genArmy, genFleet, newArmy, clearSel, renderAll, get S() { return S; }, get P() { return P; }, get SEA() { return SEA; }, get NB() { return NB; }, get PS() { return PS; }, attack, endTurn, selectArmy, selectFleet, orderMove, orderSail, seaBattle, diploModal, rel, allied, declareWar, trade, deal, budget, income, tradeModal, helpModal, get tut() { return tut; }, armyPos: (a) => { const [x, y] = armyPos(a); return [x * view.k + view.x, y * view.k + view.y]; }, provPos: (i) => [P[i].x * view.k + view.x, P[i].y * view.k + view.y], routeText, provsOf, tradersOf, newGame, startGame, trading, hasGood };
 
 (async () => {
   try {
